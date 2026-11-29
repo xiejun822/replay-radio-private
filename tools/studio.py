@@ -2,6 +2,7 @@
 import asyncio
 import math
 import os
+import re
 import shutil
 import sys
 import subprocess
@@ -174,20 +175,57 @@ def open_editor(main_port, ffmpeg, alive, bye, clip=None, lyrics=None):
                         if not item:
                             return self._send_json(404, {"error": "切片记录已过期，请从结果页重新打开"})
                         if path.startswith("/rr/clip/info/"):
-                            return self._send_json(200, {k:item[k] for k in ("name", "song", "artist")})
-                        if path.startswith("/rr/clip/media/"):
                             try:
-                                stream = open(item["path"], "rb")
+                                size = os.path.getsize(item["path"])
                             except OSError:
-                                return self._send_json(404, {"error": "切片文件已移动或无法读取"})
-                            with stream:
-                                self.send_response(200)
-                                self.send_header("Content-Type", "video/mp4")
-                                self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
-                                self.end_headers()
-                                shutil.copyfileobj(stream, self.wfile)
-                            return
+                                return self._send_json(404, {"error": "已保存的切片文件无法读取"})
+                            return self._send_json(200, dict(size=size, **{k: item[k] for k in ("name", "song", "artist")}))
+                        if path.startswith("/rr/clip/media/"):
+                            return self.send_clip(item["path"])
                     return super().do_GET()
+
+                def send_clip(self, path):
+                    try:
+                        stream = open(path, "rb")
+                    except OSError:
+                        return self._send_json(404, {"error": "切片文件已移动或无法读取"})
+                    with stream:
+                        size = os.fstat(stream.fileno()).st_size
+                        start, end = 0, size - 1
+                        requested = self.headers.get("Range")
+                        if requested:
+                            match = re.fullmatch(r"bytes=(\d{0,19})-(\d{0,19})", requested)
+                            if match and any(match.groups()):
+                                left, right = match.groups()
+                                start = int(left) if left else max(0, size - int(right))
+                                if left and right:
+                                    end = min(end, int(right))
+                            else:
+                                start = size
+                            if start > end:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.end_headers()
+                                return
+                        remaining = end - start + 1
+                        self.send_response(206 if requested else 200)
+                        self.send_header("Content-Type", "video/mp4")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(remaining))
+                        if requested:
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.end_headers()
+                        stream.seek(start)
+                        try:
+                            while remaining:
+                                chunk = stream.read(min(remaining, 256 * 1024))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                        except ConnectionError:
+                            return
 
                 def send_bytes(self, data, content_type):
                     self.send_response(200)

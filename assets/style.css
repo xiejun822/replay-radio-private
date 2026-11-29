@@ -5666,9 +5666,11 @@ body.mv-playing .mv-disc { animation-play-state: running; }
    同时它不再占布局空间，`.wrap` 就能变成单列全宽。 */
 /* DD 板块整块全宽：三个子页（弹幕/查询、直播数据、墓碑）都在这里，
    播放器同样缩成 1px 留在后台继续放，切页不打断。 */
+body.view-revenue .wrap,
 body.view-dd .wrap {
   grid-template-columns: minmax(0, 1fr);
 }
+body.view-revenue .col-right,
 body.view-dd .col-right {
   position: absolute;
   top: 0; left: 0;
@@ -5723,6 +5725,17 @@ body.view-studio .status-dock { display: none; }
 }
 .dd-panel[hidden] { display: none; }
 body.view-dd .views { grid-column: 1 / -1; }
+body.view-revenue .views { grid-column: 1 / -1; min-width: 0; }
+body.view-revenue .status-dock { display: none; }
+#view-revenue .rev-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 18px 0; }
+#view-revenue label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
+#rev-result h2 { margin: 0 auto 0 0; }
+#rev-summary { font-weight: 600; }
+.rev-scroll { max-height: 58vh; overflow: auto; }
+.rev-scroll table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.rev-scroll th, .rev-scroll td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); }
+.rev-scroll th:last-child, .rev-scroll td:last-child { text-align: right; white-space: nowrap; }
+.rev-scroll th { position: sticky; top: 0; background: var(--bg); }
 
 /* 直播数据：日历在左占大半，粉丝趋势在右（原来是上下堆叠，日历格子宽到 185px，
    又稀又空；并排后格子约 110px，接近 vtb.cat 的密度）。 */
@@ -6670,8 +6683,28 @@ body.view-dd .views { grid-column: 1 / -1; }
 }
 .rc-meta-row .rc-size { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-.rc-file { grid-template-columns: minmax(0, 1fr) 78px 116px 52px; }
-.rc-file .op { text-align: right; }
+.rc-file { grid-template-columns: minmax(0, 1fr) 78px 116px auto; }
+.rc-file .op, .rc-range { display: flex; align-items: center; gap: 6px; }
+.rc-chapters { padding: 12px; border-bottom: 1px solid var(--line-2); }
+.rc-chapters strong, #rc-chapter-note { overflow-wrap: anywhere; }
+#rc-chapter-list { max-height: 48vh; overflow: auto; display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,265px),1fr)); gap: 8px; }
+.rc-chapter-row { display: flex; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--line-2); border-radius: 6px; }
+.rc-preview-thumb { position: relative; flex: 0 0 96px; height: 54px; padding: 0; border: 0; background: #17171c; color: white; cursor: pointer; }
+.rc-preview-thumb img { width: 100%; height: 100%; object-fit: contain; }
+.rc-preview-thumb span { position: absolute; right: 2px; bottom: 2px; background: #17171cd9; padding: 1px 4px; font-size: 11px; }
+#rc-preview { box-sizing: border-box; width: 100%; border: 1px solid var(--line-2); border-radius: 10px; color: var(--text); background: var(--bg); padding: 12px; }
+.rc-preview-trim { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0; border: 1px solid var(--line-2); }
+#rc-trim-range { font-variant-numeric: tabular-nums; margin-right: auto; }
+#library-online .col-act { width: 116px; }
+#library-local[hidden], #library-online[hidden], #rc-custom-range[hidden] { display: none; }
+.rc-library-playing .col-right :is(.np,.next,#offline-banner,#qn-wrap,.pv-topbtns) { display: none; }
+.rc-preview-head { display: flex; justify-content: space-between; align-items: center; }
+#rc-preview[hidden], #rc-play-note:empty { display: none; }
+#rc-chapter-list label { display: block; padding: 3px 0; }
+.rc-range { flex-wrap: wrap; margin: 8px 0; }
+.rc-range input[type=number] { width: 7em; }
+#rc-chapter-dir { max-width: 100%; }
+.rc-mini:disabled { opacity: .6; cursor: default; }
 .rc-mini {
   padding: 2px 7px;
   border: 1px solid var(--line-2);
@@ -6702,7 +6735,7 @@ body.view-dd .views { grid-column: 1 / -1; }
 
 @media (max-width: 640px) {
   /* 窄屏只留文件名与大小；时间放不下时先砍 —— 文件名里本来就带开录时间 */
-  .rc-file { grid-template-columns: minmax(0, 1fr) 70px; }
+  .rc-file { grid-template-columns: minmax(0, 1fr) auto auto; }
   .rc-file .tm { display: none; }
   .rc-bar .rc-actions { margin-left: 0; }
 }

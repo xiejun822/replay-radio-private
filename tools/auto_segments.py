@@ -212,7 +212,7 @@ def run_ff(ff, args, timeout=600, cwd=None):
                           creationflags=NO_WINDOW, startupinfo=HIDE_SI)
 
 
-def chunk_features(ff, url, start, dur, wavname, cwd=None, feat_name=None):
+def chunk_features(ff, url, start, dur, wavname, cwd=None, feat_name=None, local=False):
     """取 [start, start+dur) 的音频并算出逐秒特征。结果按块落盘缓存。
 
     cwd 是临时目录：并发时每个块必须用自己的目录（wav 与 ffmpeg 的输出文件名固定，
@@ -241,7 +241,7 @@ def chunk_features(ff, url, start, dur, wavname, cwd=None, feat_name=None):
     # 特征缓存按 cid 命名（feat_name），不跟着 wav 的固定名走 —— 否则不同分P 会互相命中
     fc = os.path.join(FEAT, "%s_%d_%s.json"
                       % (feat_name or wavname[:-4], start, FEAT_VERSION))
-    if os.path.exists(fc):
+    if not local and os.path.exists(fc):
         try:
             with open(fc, encoding="utf-8") as f:
                 cached = json.load(f)
@@ -251,12 +251,13 @@ def chunk_features(ff, url, start, dur, wavname, cwd=None, feat_name=None):
             pass
 
     hdr = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
-    r = run_ff(ff, ["-headers", hdr, "-ss", str(start), "-t", str(dur),
+    input_opts = [] if local else ["-headers", hdr]
+    r = run_ff(ff, input_opts + ["-ss", str(start), "-t", str(dur),
                     "-i", url, "-vn", "-ac", "1", "-ar", "16000",
                     "-c:a", "pcm_s16le", "-y", wavname], cwd=cwd)
-    if not os.path.exists(os.path.join(cwd, wavname)) \
+    if r.returncode or not os.path.exists(os.path.join(cwd, wavname)) \
             or os.path.getsize(os.path.join(cwd, wavname)) < 1000:
-        raise RuntimeError("下载失败：%s" % r.stderr.decode("utf-8", "replace")[-200:])
+        raise RuntimeError("读取音频失败：%s" % r.stderr.decode("utf-8", "replace")[-200:])
 
     def band(name, filt, key, parse=None):
         out = "b_%s.txt" % name
@@ -298,7 +299,8 @@ def chunk_features(ff, url, start, dur, wavname, cwd=None, feat_name=None):
             "crest": crest[i],
             "zcr": zcr[i],
         })
-    save_feat(fc, dur, rows)
+    if not local:
+        save_feat(fc, dur, rows)
     return rows
 
 

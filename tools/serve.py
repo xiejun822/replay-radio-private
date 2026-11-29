@@ -30,6 +30,9 @@ import hashlib
 import http.client
 import html
 import json
+import math
+from functools import lru_cache
+import tempfile
 import os
 import queue
 import re
@@ -1115,10 +1118,11 @@ STATIONLESS_OK = (
     "/api/playlist/create", "/api/playlist/move",
     "/api/playlist/like", "/api/lyrics", "/api/stations/weibo", "/api/dd/actions", "/api/dd/wordcloud", "/api/dd/lives", "/api/dd/fans", "/api/dd/profile",
     # 录播姬：录的是任意直播间，与「有没有注册主播」无关
-    "/api/recorder/state", "/api/recorder/files", "/api/recorder/add",
+    "/api/revenue", "/api/recorder/state", "/api/recorder/files", "/api/recorder/add",
     "/api/recorder/remove", "/api/recorder/start", "/api/recorder/stop",
     "/api/recorder/settings", "/api/recorder/pick", "/api/recorder/open",
     "/api/recorder/name_test", "/api/recorder/reveal",
+    "/api/recorder/segments", "/api/recorder/media", "/api/recorder/preview", "/api/recorder/export", "/api/clip/start", "/api/clip/status",
 )
 
 
@@ -2397,7 +2401,7 @@ def _clip_existing(outdir, base, auto, source, dur, ff):
         if "source" in meta:
             if meta["source"] != source:
                 continue
-        elif base != auto or not meta.get("candidates"):
+        elif "path" in source or base != auto or not meta.get("candidates"):
             continue  # Legacy custom names do not identify a recording or its bounds.
         try:
             size = os.path.getsize(path)
@@ -2423,6 +2427,17 @@ def _clip_existing(outdir, base, auto, source, dur, ff):
     return None
 
 
+def _clip_inputs(media, at):
+    seek = ["-ss", "%.3f" % at, "-i"]
+    if media["kind"] == "local":
+        return seek + [media["path"], "-map", "0:v:0", "-map", "0:a:0?"]
+    headers = ["-headers", "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA]
+    if media["kind"] == "dash":
+        return (headers + seek + [media["v"]] + headers + seek + [media["a"]]
+                + ["-map", "0:v:0", "-map", "1:a:0"])
+    return headers + seek + [media["url"], "-map", "0:v:0", "-map", "0:a:0?"]
+
+
 def _clip_worker(items, outdir):
     global CLIP_JOB
     try:
@@ -2430,7 +2445,6 @@ def _clip_worker(items, outdir):
     except Exception:
         NO_WINDOW, HIDE_SI = 0, None
     ff = seg_ffmpeg()
-    hdr = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
     for i, it in enumerate(items):
         if CLIP_JOB.get("cancel"):
             break
@@ -2442,8 +2456,16 @@ def _clip_worker(items, outdir):
         with CLIP_LOCK:
             CLIP_JOB.update(idx=i + 1, current=name, filename=name, percent=None, stage="正在检查已有文件")
         try:
-            source = {key: it[key] for key in ("bvid", "cid", "start", "end")}
-            dur = max(0.5, min(CLIP_MAX_SEC, it["end"] - it["start"]))
+            if "local" in it:
+                path, version = _rc_source(it["local"])
+                if version != it["version"]:
+                    raise ValueError("原录像已变更，请重新分段")
+                source = dict(path=path, version=version, start=it["start"], end=it["end"])
+            else:
+                source = {key: it[key] for key in ("bvid", "cid", "start", "end")}
+            dur = it["end"] - it["start"]
+            if "local" not in it:
+                dur = max(0.5, min(CLIP_MAX_SEC, dur))
             existing = _clip_existing(outdir, base, auto, source, dur, ff)
             if existing:
                 out, covers = existing
@@ -2454,8 +2476,7 @@ def _clip_worker(items, outdir):
                 name = os.path.basename(out)
                 with CLIP_LOCK:
                     CLIP_JOB.update(current=name, filename=name, stage="正在读取视频")
-                media = _clip_media(it["bvid"], it["cid"])
-                ss = "%.3f" % float(it["start"])
+                media = {"kind": "local", "path": path} if "local" in it else _clip_media(it["bvid"], it["cid"])
                 tail = ["-t", "%.3f" % dur,
                         "-vf", CLIP_VF,
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -2464,17 +2485,8 @@ def _clip_worker(items, outdir):
                         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
                         "-sn", "-dn",
                         "-movflags", "+faststart", "-y", out]
-                if media["kind"] == "dash":
-                    # 两路输入各带一次 -ss：只会作用于紧随其后的那个 -i
-                    cmd = [ff, "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
-                           "-nostats",
-                           "-headers", hdr, "-ss", ss, "-i", media["v"],
-                           "-headers", hdr, "-ss", ss, "-i", media["a"],
-                           "-map", "0:v:0", "-map", "1:a:0"] + tail
-                else:
-                    cmd = [ff, "-hide_banner", "-loglevel", "error", "-progress", "pipe:1",
-                           "-nostats", "-headers", hdr,
-                           "-ss", ss, "-i", media["url"]] + tail
+                cmd = [ff, "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
+                cmd += _clip_inputs(media, it["start"]) + tail
                 # stderr 并进 stdout：分开两个管道又只读一个，错误多一点就会把 ffmpeg 卡死
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, encoding="utf-8", errors="ignore",
@@ -2530,15 +2542,6 @@ def api_clip_start(obj):
         return 400, {"error": "没有选中任何分段"}
     if len(items) > CLIP_MAX_ITEMS:
         return 400, {"error": "一次最多保存 %d 段" % CLIP_MAX_ITEMS}
-    outdir = _clip_check_dir(obj.get("dir") or _clip_default_dir())
-    if not outdir:
-        return 400, {"error": "保存路径不合法（不能写系统目录）"}
-    try:
-        os.makedirs(outdir, exist_ok=True)
-    except OSError as e:
-        return 400, {"error": "创建目录失败：%s" % e}
-    if seg_ffmpeg() == "":
-        return 400, {"error": "本机没找到 ffmpeg，无法保存"}
     clean = []
     for it in items:
         try:
@@ -2557,6 +2560,20 @@ def api_clip_start(obj):
                       "name": str(it.get("name") or "").strip()[:80]})
     if not clean:
         return 400, {"error": "分段数据不完整"}
+    return _start_clip_batch(clean, obj.get("dir"))
+
+
+def _start_clip_batch(clean, directory):
+    global CLIP_JOB
+    outdir = _clip_check_dir(directory or _clip_default_dir())
+    if not outdir:
+        return 400, {"error": "保存路径不合法（不能写系统目录）"}
+    try:
+        os.makedirs(outdir, exist_ok=True)
+    except OSError as e:
+        return 400, {"error": "创建目录失败：%s" % e}
+    if seg_ffmpeg() == "":
+        return 400, {"error": "本机没找到 ffmpeg，无法保存"}
     batch_id = uuid.uuid4().hex
     with CLIP_LOCK:
         if CLIP_JOB.get("running"):
@@ -2650,54 +2667,71 @@ def api_clip_cover_choose(obj):
                  "landscape": r["landscape"], "portrait": r["portrait"]}
 
 
-def _pick_dir_win32(initial=""):
-    """Windows 原生「选择文件夹」对话框（ctypes，不依赖 tk/Add-Type）。"""
+def _pick_dir_win32(initial="", title="选择保存片段的位置"):
+    """显示 Windows 文件夹选择框，返回选中的路径或空串（取消）。"""
     if os.name != "nt":
         return None
+    import ctypes
+    from ctypes import wintypes as wt
+
+    shell = ctypes.windll.shell32
+    user = ctypes.windll.user32
+    ole = ctypes.windll.ole32
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, wt.HWND, wt.UINT, wt.LPARAM, wt.LPARAM)
+
+    class BrowseInfo(ctypes.Structure):
+        _fields_ = [("owner", wt.HWND), ("root", ctypes.c_void_p),
+                    ("display", wt.LPWSTR), ("title", wt.LPCWSTR), ("flags", wt.UINT),
+                    ("callback", callback_type), ("param", wt.LPARAM), ("image", ctypes.c_int)]
+
+    # PIDL 和窗口句柄在 64 位 Windows 上是指针；ctypes 默认的 int 会截断地址。
+    browse = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(BrowseInfo))(
+        ("SHBrowseForFolderW", shell))
+    shell.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wt.LPWSTR]
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole.CoTaskMemFree.restype = None
+    # 使用本次调用独立的函数原型，避免同一进程中其他窗口操作更改参数类型。
+    send_message = ctypes.WINFUNCTYPE(wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)(
+        ("SendMessageW", user))
+    user.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, wt.UINT]
+    selected = ctypes.create_unicode_buffer(initial)
+
+    @callback_type
+    def on_open(hwnd, message, _item, _data):
+        if message == 1:  # BFFM_INITIALIZED
+            if initial:
+                send_message(hwnd, 0x400 + 103, 1, ctypes.addressof(selected))  # BFFM_SETSELECTIONW
+            user.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0003)  # HWND_TOPMOST, 保持尺寸与位置
+        return 0
+
+    hr = ole.CoInitialize(None)
+    if hr < 0:
+        raise OSError("初始化 Windows 选择器失败 (0x%08X)" % (hr & 0xffffffff))
     try:
-        import ctypes
-        from ctypes import wintypes
-        ole32 = ctypes.windll.ole32
-        shell32 = ctypes.windll.shell32
-        ole32.CoInitialize(None)
-
-        class BROWSEINFOW(ctypes.Structure):
-            _fields_ = [("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
-                        ("pszDisplayName", wintypes.LPWSTR), ("lpszTitle", wintypes.LPCWSTR),
-                        ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
-                        ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int)]
-
-        BFFM_INITIALIZED = 1
-        BFFM_SETSELECTIONW = 0x400 + 102
-        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HWND, ctypes.c_uint,
-                                     wintypes.WPARAM, wintypes.LPARAM)
-        init = os.path.abspath(initial) if initial else ""
-
-        def _cb(hwnd, msg, wp, lp):
-            if msg == BFFM_INITIALIZED and init:
-                shell32.SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, init)
-            return 0
-
-        fn = WNDPROC(_cb)
-        buf = ctypes.create_unicode_buffer(1024)
-        bi = BROWSEINFOW(None, None, buf, "选择保存片段的位置", 0, fn, 0, 0)
-        pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+        display = ctypes.create_unicode_buffer(260)
+        info = BrowseInfo(None, None, ctypes.cast(display, wt.LPWSTR), title,
+                          0x0041, on_open, 0, 0)  # 文件系统目录，可新建文件夹
+        pidl = browse(ctypes.byref(info))
         if not pidl:
             return ""
         try:
-            out = ctypes.create_unicode_buffer(2048)
-            if not shell32.SHGetPathFromIDListW(pidl, out):
-                return ""
-            return out.value
+            path = ctypes.create_unicode_buffer(260)
+            if not shell.SHGetPathFromIDListW(pidl, path):
+                raise OSError("无法读取选中的文件夹路径")
+            return path.value
         finally:
-            ole32.CoTaskMemFree(pidl)
-    except Exception:
-        return None
+            ole.CoTaskMemFree(pidl)
+    finally:
+        ole.CoUninitialize()
 
 
 def api_clip_pick(obj):
     cur = _clip_check_dir(obj.get("initial") or _clip_default_dir()) or _clip_default_dir()
-    p = _pick_dir_win32(cur)
+    try:
+        p = _pick_dir_win32(cur)
+    except OSError as exc:
+        return 500, {"error": str(exc)}
     if p is None:
         return 501, {"error": "这个系统不支持原生文件夹选择，请直接输入路径", "dir": ""}
     if p == "":
@@ -2983,7 +3017,7 @@ def _rc_rt(room):
             "state": "idle", "since": 0, "file": "", "bytes": 0, "error": "",
             "pid": 0, "title": "", "living": False, "next": 0,
             "liveTitle": "", "segNo": 0, "xml": "", "cover": "",
-            "area": "", "titleAt": 0, "skip": ""})
+            "area": "", "skip": ""})
 
 
 def _rc_busy():
@@ -3038,10 +3072,13 @@ def _rc_room_info(room):
     x = d.get("data") or {}
     if not str(x.get("room_id") or "").isdigit():
         raise RuntimeError("房间不存在")
+    status = str(x.get("live_status"))
+    if status not in ("0", "1", "2"):
+        raise RuntimeError("B 站返回的 live_status 无效：%s" % status)
     area = x.get("area_name") or ""
     parent = x.get("parent_area_name") or ""
     return {"uid": str(x.get("uid") or ""), "title": x.get("title") or "",
-            "living": int(x.get("live_status") or 0) == 1,
+            "living": status == "1",
             "area": (parent + " · " + area) if (parent and area) else (area or parent),
             "cover": x.get("keyframe") or x.get("user_cover") or ""}
 
@@ -3958,7 +3995,7 @@ def _rc_launch(doc, r):
               next=0, living=True, segNo=seg_no, liveTitle=info.get("title") or "",
               title=info.get("title") or rt.get("title"), area=info.get("area") or "",
               name=r.get("name") or room, cover=base + ".cover.jpg",
-              xml=base + ".xml", titleAt=now, skip="")
+              xml=base + ".xml", liveCheckAt=now + RC_POLL, offlinePending=False, skip="")
     _rc_log("开始录制 → %s" % os.path.basename(out), room, r.get("name"), "ok")
     if st["cover"]:
         _rc_cover_save(info.get("cover"), base + ".cover.jpg")
@@ -4013,6 +4050,38 @@ def _rc_tick():
                     rt["bytes"] = os.path.getsize(rt["file"]) if rt["file"] else 0
                 except OSError:
                     pass
+                # 拉流进程在重连时仍然存活。用房间状态确认下播，再收尾当前文件。
+                if now >= rt.get("liveCheckAt", 0):
+                    try:
+                        info = _rc_room_info(room)
+                    except Exception:
+                        info = None
+                    if RC_PROC.get(room) is not p:
+                        continue  # 查询期间已被手动停止
+                    rt["liveCheckAt"] = time.time() + RC_POLL
+                    if info is None:
+                        rt["offlinePending"] = False
+                    elif not info["living"]:
+                        if rt.get("offlinePending"):
+                            _rc_kill(room, "主播已下播")
+                            rt.update(state="waiting" if r["enabled"] else "idle", living=False,
+                                      next=time.time() + RC_POLL, offlinePending=False)
+                            live_n -= 1
+                            if st["notify"]:
+                                _rc_notify("录制结束", r.get("name") or room, room, r.get("name"))
+                            tray_tip(None)
+                            continue
+                        rt.update(offlinePending=True, liveCheckAt=time.time() + 10)
+                    else:
+                        rt["offlinePending"] = False
+                        new_title = info.get("title") or ""
+                        if st["segmentTitle"] and new_title and rt.get("liveTitle") and new_title != rt["liveTitle"]:
+                            _rc_rotate(doc, r, "标题变更")
+                            continue
+                        if new_title:
+                            rt.update(title=new_title, liveTitle=new_title)
+                if rt.get("offlinePending"):
+                    continue  # 等待确认时保留当前文件，避免刚下播又切出空文件
                 # 自动分段：按大小 / 按时间
                 size_mb = (rt.get("bytes") or 0) / 1024.0 ** 2
                 mins = (now - (rt.get("since") or now)) / 60.0
@@ -4021,23 +4090,6 @@ def _rc_tick():
                             and mins >= st["segmentMinutes"])):
                     _rc_rotate(doc, r, "自动分段")
                     continue
-                # 改标题分段：每 2 分钟问一次（不查的话标题只在开播时那次请求里）
-                if st["segmentTitle"] and now - (rt.get("titleAt") or 0) > 120:
-                    rt["titleAt"] = now
-                    try:
-                        info = _rc_room_info(room)
-                        new_title = info.get("title") or ""
-                        if new_title and rt.get("liveTitle") and new_title != rt["liveTitle"]:
-                            _rc_log("直播间改了标题（%s）→ 分段" % new_title[:40],
-                                    room, r.get("name"))
-                            _rc_rotate(doc, r, "标题变更")
-                            continue
-                        if new_title:
-                            rt["liveTitle"] = new_title
-                            rt["title"] = new_title
-                        rt["living"] = info.get("living")
-                    except Exception:
-                        pass
                 continue
             RC_PROC.pop(room, None)
             live_n = max(0, live_n - 1)
@@ -4233,46 +4285,313 @@ def api_rc_files(query):
     else:
         targets = [(r["room"], r.get("name") or r["room"],
                     r.get("dir") or doc["settings"]["dir"]) for r in doc["rooms"]]
+    if not room:
+        targets.append(("", "", doc["settings"]["dir"]))
     out = []
-    seen = set()
-    for rm, nm, d in targets:
-        d2 = _clip_check_dir(d)
-        if not d2 or not os.path.isdir(d2):
+    seen_dirs = set()
+    active = _rc_active_files()
+    for rm, nm, directory in targets:
+        root = _clip_check_dir(directory)
+        if not root:
             continue
-        try:
-            names = os.listdir(d2)
-        except OSError:
-            continue
-        for f in names:
-            if not f.lower().endswith(".flv"):
+        for folder, dirs, files in os.walk(root):
+            key = os.path.normcase(os.path.realpath(folder))
+            if key in seen_dirs:
+                dirs.clear()
                 continue
-            fp = os.path.join(d2, f)
-            # 多个房间用同一个输出目录时（默认就是），同一文件只会被扫一次
-            if fp in seen:
-                continue
-            try:
-                stt = os.stat(fp)
-            except OSError:
-                continue
-            seen.add(fp)
-            out.append({"room": rm, "name": nm, "file": f, "size": stt.st_size,
-                        "mtime": int(stt.st_mtime), "dir": d2,
-                        "path": fp})
+            seen_dirs.add(key)
+            depth = len(os.path.relpath(folder, root).split(os.sep)) if folder != root else 0
+            if depth >= RC_NAME_MAX_DEPTH - 1:
+                dirs.clear()
+            for name in files:
+                if not name.lower().endswith(".flv"):
+                    continue
+                path = os.path.join(folder, name)
+                try:
+                    stat = os.stat(path)
+                except OSError:
+                    continue
+                out.append({"room": rm, "name": nm, "file": name, "size": stat.st_size,
+                            "mtime": int(stat.st_mtime), "dir": folder, "path": path,
+                            "recording": os.path.normcase(os.path.realpath(path)) in active})
     out.sort(key=lambda x: -x["mtime"])
     return 200, {"files": out[:300], "total": len(out),
                  "dir": doc["settings"]["dir"]}
 
 
+RC_SEG_LOCK = threading.Lock()
+RC_SEG_JOB = {}
+
+
+def _rc_active_files():
+    with REC_LOCK:
+        paths = [rt["file"] for rt in RC_RT.values() if rt.get("file") and rt.get("state") == "recording"]
+    return {os.path.normcase(os.path.realpath(p)) for p in paths}
+
+
+def _rc_source(raw):
+    path = os.path.realpath(str(raw or ""))
+    if not path.lower().endswith(".flv"):
+        raise ValueError("请选择录制文件列表里的 FLV")
+    doc = _rc_doc()
+    roots = [doc["settings"]["dir"]] + [r.get("dir") for r in doc["rooms"]]
+    for directory in filter(None, roots):
+        root = os.path.normcase(os.path.realpath(directory))
+        try:
+            inside = os.path.commonpath([root, os.path.normcase(path)]) == root
+        except ValueError:
+            continue
+        if inside:
+            break
+    else:
+        raise ValueError("录像不在已配置的录制目录内")
+    if os.path.normcase(path) in _rc_active_files():
+        raise ValueError("录像还在写入，请等这一份录完")
+    stat = os.stat(path)
+    return path, "%s-%s" % (stat.st_size, stat.st_mtime_ns)
+
+
+def _rc_segment_cache(path):
+    name = uuid.uuid5(uuid.NAMESPACE_URL, os.path.normcase(path)).hex + ".json"
+    return os.path.join(APPDIR, ".recorder-segments", name)
+
+
+def _rc_media_duration(raw, path, ff, flags):
+    try:
+        duration = float(raw)
+        if math.isfinite(duration) and duration > 0:
+            return duration
+    except (TypeError, ValueError):
+        pass
+    # 未正常收尾的 FLV 可能把 duration 留为 0。顺序读包，用输出时间轴计时。
+    scan = subprocess.run([ff, "-nostdin", "-v", "error", "-nostats", "-stats_period", "30",
+                           "-progress", "pipe:1", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
+                           "-c", "copy", "-f", "null", "-"], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=1800, creationflags=flags)
+    times = re.findall(rb"^out_time_us=([0-9]+)\s*$", scan.stdout, re.M)
+    if scan.returncode or not times or int(times[-1]) <= 0:
+        raise ValueError("录像缺少有效时长，扫描音视频数据也未能确定可切片的范围")
+    return int(times[-1]) / 1_000_000
+
+
+def _rc_analyze(path, version):
+    try:
+        import auto_segments as seg
+        ff = seg_ffmpeg()
+        if not ff:
+            raise ValueError("本机缺少分段所需的 FFmpeg")
+        probe = os.path.join(os.path.dirname(ff), "ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if not os.path.isfile(probe):
+            probe = shutil.which("ffprobe")
+        if not probe:
+            raise ValueError("本机缺少读取录像时长所需的 ffprobe")
+        info = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+                               "-of", "json", path], capture_output=True, timeout=90, creationflags=seg.NO_WINDOW)
+        if info.returncode:
+            raise ValueError("录像读取失败：" + info.stderr.decode("utf-8", "replace")[-160:])
+        media = json.loads(info.stdout)
+        kinds = {stream["codec_type"] for stream in media.get("streams", [])}
+        if "video" not in kinds:
+            raise ValueError("录像里没有可导出的视频轨")
+        duration = _rc_media_duration(media.get("format", {}).get("duration"), path, ff, seg.NO_WINDOW)
+        rows = []
+        if "audio" in kinds and duration >= 30:
+            with tempfile.TemporaryDirectory() as folder:
+                for start in range(0, math.ceil(duration), seg.CHUNK):
+                    length = min(seg.CHUNK, duration - start)
+                    if length < 0.1:
+                        break
+                    chunk = seg.chunk_features(ff, path, start, length, "chunk.wav", cwd=folder, local=True)
+                    if not chunk:
+                        raise ValueError("未能读取第 %d 秒附近的音频特征" % start)
+                    rows.extend(chunk)
+                    with RC_SEG_LOCK:
+                        RC_SEG_JOB["percent"] = min(99, round(100 * (start + length) / duration))
+        args = seg.default_args()
+        intervals, *_ = seg.detect(rows, args.min_seg, args.min_gap, args.max_seg, args.snap)
+        result = {"version": version, "duration": duration,
+                  "segments": [[a, min(b, duration)] for a, b in intervals if a < duration]}
+        if _rc_source(path)[1] != version:
+            raise ValueError("分析期间录像已变更，请重新分段")
+        cache = _rc_segment_cache(path)
+        _write_json_file(cache + ".tmp", result)
+        os.replace(cache + ".tmp", cache)
+        with RC_SEG_LOCK:
+            RC_SEG_JOB.update(running=False, percent=100)
+    except Exception as exc:
+        with RC_SEG_LOCK:
+            RC_SEG_JOB.update(running=False, error=str(exc)[:300])
+
+
+def api_rc_segments(obj):
+    try:
+        path, version = _rc_source(obj.get("path"))
+    except (ValueError, OSError) as exc:
+        return 400, {"error": str(exc)}
+    cached = _read_json_file(_rc_segment_cache(path))
+    if isinstance(cached, dict) and cached.get("version") == version:
+        return 200, cached
+    with RC_SEG_LOCK:
+        same = RC_SEG_JOB.get("path") == path and RC_SEG_JOB.get("version") == version
+        if RC_SEG_JOB.get("running"):
+            if same:
+                return 200, dict(RC_SEG_JOB)
+            return 409, {"error": "正在分析另一份录像，请稍后再试"}
+        if obj.get("poll"):
+            if same and RC_SEG_JOB.get("error"):
+                return 400, {"error": RC_SEG_JOB["error"]}
+            return 409, {"error": "录像或任务已变更，请重新打开分段"}
+        RC_SEG_JOB.clear()
+        RC_SEG_JOB.update(path=path, version=version, running=True, percent=0)
+        state = dict(RC_SEG_JOB)
+    threading.Thread(target=_rc_analyze, args=(path, version), daemon=True).start()
+    return 200, state
+
+
+RC_PREVIEW_SLOTS = threading.BoundedSemaphore(2)
+
+
+@lru_cache(maxsize=1)
+def _rc_playable_mp4(path, version):
+    # 缓存最近一份录像。目录由缓存和进行中的 HTTP 请求共同持有，换片后自动释放。
+    folder = tempfile.TemporaryDirectory(prefix="ReplayRadio-play-")
+    output = os.path.join(folder.name, "recording.mp4")
+    ff = seg_ffmpeg()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        probe = os.path.join(os.path.dirname(ff), "ffprobe.exe" if os.name == "nt" else "ffprobe")
+        streams = subprocess.check_output([probe, "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+                                           "-of", "json", path], timeout=45, creationflags=flags)
+        codecs = {s["codec_type"]: s["codec_name"] for s in json.loads(streams)["streams"]}
+        if "video" not in codecs:
+            raise ValueError("录像缺少视频轨")
+        video = ["-c:v", "copy"] if codecs["video"] == "h264" else ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+        audio = ["-c:a", "copy" if codecs.get("audio") == "aac" else "aac"]
+        subprocess.run([ff, "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
+                       + video + audio + [output], check=True, timeout=7200, creationflags=flags,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return folder, output
+    except BaseException:
+        folder.cleanup()
+        raise
+
+
+def api_rc_preview(query):
+    try:
+        bvid = query.get("bvid", [""])[0]
+        if bvid:
+            cid = query.get("cid", [""])[0]
+            if not re.fullmatch(r"BV[a-zA-Z0-9]{10}", bvid) or not re.fullmatch(r"[0-9]{1,20}", cid):
+                raise ValueError("回放的 BV 号或分 P 编号无效")
+            start = float(query.get("start", [""])[0])
+            end = float(query.get("end", [""])[0])
+            if not 0 <= start < end or not math.isfinite(end):
+                raise ValueError("回放分段起止时间无效")
+        else:
+            path, version = _rc_source(query.get("path", [""])[0])
+            cache = _read_json_file(_rc_segment_cache(path)) or {}
+            if cache.get("version") != version or query.get("version", [""])[0] != version:
+                raise ValueError("录像或分段已变更，请重新打开分段")
+            segments = cache.get("segments") or []
+            index = int(query.get("segment", ["0"])[0]) - 1
+            if not 0 <= index < len(segments):
+                raise ValueError("请选择已有的段号")
+            start, end = segments[index]
+        mode = query.get("mode", [""])[0]
+        length = min(12, end - start)
+        if mode in ("frame", "middle"):
+            at = (start + end) / 2 if mode == "frame" else (start + end - length) / 2
+        elif mode in ("full", "start"):
+            at = start
+            if mode == "full":
+                length = end - start
+        elif mode == "end":
+            at = end - length
+        else:
+            raise ValueError("未知预览位置")
+    except (ValueError, OSError) as exc:
+        return 400, "text/plain", str(exc).encode()
+    if bvid and length > CLIP_MAX_SEC:
+        return 400, "text/plain", "整段预览最长 60 分钟，请选择快听位置".encode()
+    try:
+        media = _clip_media(bvid, cid) if bvid else {"kind": "local", "path": path}
+    except Exception as exc:
+        return 502, "text/plain", ("读取 B 站回放失败：" + str(exc)[:180]).encode()
+    args = [seg_ffmpeg(), "-nostdin", "-v", "error"] + _clip_inputs(media, at)
+    if mode == "frame":
+        mime = "image/jpeg"
+        args += ["-frames:v", "1", "-vf", "scale=240:144:force_original_aspect_ratio=decrease",
+                 "-c:v", "mjpeg", "-an", "-f", "image2pipe"]
+    else:
+        mime = "video/mp4"
+        args += ["-t", "%.3f" % length, "-vf",
+                 "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+                 "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
+                 "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"]
+    try:
+        with RC_PREVIEW_SLOTS:
+            if mode == "full":
+                # 长片段直接写入临时文件，HTTP 发送完毕或断开时由处理器关闭并删除。
+                preview = tempfile.TemporaryFile()
+                try:
+                    result = subprocess.run(args + ["pipe:1"], stdout=preview, stderr=subprocess.DEVNULL,
+                                            timeout=max(90, length * 2),
+                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if result.returncode or preview.tell() == 0:
+                        raise ValueError("整段预览生成失败，请检查原录像是否可读")
+                    preview.seek(0)
+                    return 200, mime, preview
+                except BaseException:
+                    preview.close()
+                    raise
+            result = subprocess.run(args + ["pipe:1"], capture_output=True, timeout=90,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode or not result.stdout:
+            raise ValueError("未能读取这段录像的画面")
+        return 200, mime, result.stdout
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return 422, "text/plain", str(exc).encode()
+
+
+def api_rc_export(obj):
+    try:
+        path, version = _rc_source(obj.get("path"))
+        cache = _read_json_file(_rc_segment_cache(path)) or {}
+        if version != obj.get("version") or cache.get("version") != version:
+            raise ValueError("录像已变更，请重新打开分段")
+        items = obj.get("items")
+        if not isinstance(items, list) or not 1 <= len(items) <= CLIP_MAX_ITEMS:
+            raise ValueError("一次请选择 1 到 %d 个分段" % CLIP_MAX_ITEMS)
+        clean = []
+        for it in items:
+            if not isinstance(it, dict):
+                raise ValueError("缺少分段起止时间")
+            a, b = float(it["start"]), float(it["end"])
+            if not 0 <= a < b <= cache["duration"]:
+                raise ValueError("分段起止时间超出录像时长或顺序有误")
+            if b - a > CLIP_MAX_SEC:
+                raise ValueError("每个导出片段最长 %d 分钟" % (CLIP_MAX_SEC // 60))
+            number = int(it["n"])
+            if number < 1:
+                raise ValueError("段号须大于零")
+            clean.append(dict(local=path, version=version, start=a, end=b, n=number,
+                              title=os.path.splitext(os.path.basename(path))[0]))
+        return _start_clip_batch(clean, obj.get("dir"))
+    except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+        return 400, {"error": "无法导出分段：" + str(exc)}
+
+
 def api_rc_add(obj):
     """POST /api/recorder/add {input} —— 房间号 / 直播间链接 / 主播 UID。"""
     _rc_ensure_loop()
-    doc = _rc_doc()
-    if len(doc["rooms"]) >= RC_MAX_ROOMS:
-        return 400, {"error": "最多 %d 个房间，先删掉不用的" % RC_MAX_ROOMS}
     try:
         room, uid, name, face = _rc_parse(obj.get("input"))
     except Exception as e:
         return 400, {"error": str(e)[:160]}
+    # 房间解析期间用户可能改了输出目录，保存时读取最新设置。
+    doc = _rc_doc()
+    if len(doc["rooms"]) >= RC_MAX_ROOMS:
+        return 400, {"error": "最多 %d 个房间，先删掉不用的" % RC_MAX_ROOMS}
     if any(r["room"] == room for r in doc["rooms"]):
         return 400, {"error": "这个直播间已经加过了（房间 %s）" % room}
     # 自动录制开着时，加进来就开始监控 —— 用户不必再点一次「开始监控」
@@ -4435,7 +4754,10 @@ def api_rc_name_test(obj):
 def api_rc_pick(obj):
     doc = _rc_doc()
     cur = _clip_check_dir(doc["settings"]["dir"]) or _rc_default_dir()
-    p = _pick_dir_win32(cur)
+    try:
+        p = _pick_dir_win32(cur, "选择录制输出目录")
+    except OSError as exc:
+        return 500, {"error": str(exc)}
     if p is None:
         return 501, {"error": "这个系统不支持原生文件夹选择，请直接输入路径"}
     if p == "":
@@ -7686,6 +8008,44 @@ def _dd_day(ts):
         return time.strftime("%Y-%m-%d", time.gmtime(int(ts)))
     except (TypeError, ValueError):
         return ""
+
+
+def api_revenue(query):
+    mid = (query.get("uid") or [""])[0].strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", mid):
+        return 400, {"error": "请输入有效的 B 站主播 UID"}
+    req = urllib.request.Request("https://danmakus.com/api/v2/channel?uId=" + mid,
+                                 headers={"User-Agent": UA, "Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=15) as response:
+            doc = json.load(response)
+        if not isinstance(doc, dict):
+            raise ValueError("响应格式异常")
+        if doc.get("code") != 200:
+            return 502, {"error": "弹幕库：" + str(doc.get("message") or "查询失败")[:120]}
+        data = doc["data"]
+        channel = data["channel"]
+        if str(channel["uId"]) != mid or not isinstance(data["lives"], list):
+            raise ValueError("返回的主播或场次清单与请求不符")
+        rows = {}
+        for live in data["lives"]:
+            if not live["isFinish"]:
+                continue
+            start = int(live["startDate"])
+            day = time.strftime("%Y-%m-%d %H:%M", time.gmtime(start / 1000 + 8 * 3600))
+            amount = live.get("totalIncome")
+            cents = None
+            if amount is not None:
+                amount = float(amount)
+                if math.isfinite(amount) and amount >= 0:
+                    cents = round(amount * 100)
+            rows[live["liveId"]] = {"time": day, "title": str(live.get("title") or "未命名直播"),
+                                    "cents": cents, "partial": live.get("isFull") is False}
+        return 200, {"name": str(channel.get("uName") or mid), "uid": mid,
+                     "room": str(channel.get("roomId") or ""), "more": bool(data.get("hasMoreLives")),
+                     "rows": sorted(rows.values(), key=lambda row: row["time"], reverse=True)}
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, http.client.HTTPException) as exc:
+        return 502, {"error": "弹幕库查询失败，请稍后重试（%s）" % str(exc)[:120]}
 
 
 def api_dd_lives(query):
@@ -11168,6 +11528,51 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _recorder_media(self, query):
+        try:
+            path, version = _rc_source(query.get("path", [""])[0])
+            folder, output = _rc_playable_mp4(path, version)
+            stream = open(output, "rb")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return self._json(422, {"error": "录像读取失败：" + str(exc)[:160]})
+        with stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            requested = self.headers.get("Range")
+            if requested:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", requested)
+                if match and any(match.groups()):
+                    left, right = match.groups()
+                    start = int(left) if left else max(0, size - int(right))
+                    if left and right:
+                        end = min(end, int(right))
+                else:
+                    start = size
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.end_headers()
+                    return
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, no-cache")
+            if requested:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            remaining = end - start + 1
+            self.send_header("Content-Length", str(remaining))
+            self.end_headers()
+            stream.seek(start)
+            try:
+                while remaining:
+                    chunk = stream.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (ConnectionError, BrokenPipeError):
+                pass
+
     def _sse_chat(self):
         """把服务端收到的实时弹幕用 SSE 推给页面（浏览器直连网关会被拒，见 chat 段注释）。
 
@@ -11283,10 +11688,34 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_rc_state(q))
         if parsed.path == "/api/recorder/files":
             return self._json(*api_rc_files(q))
+        if parsed.path == "/api/recorder/media":
+            return self._recorder_media(q)
+        if parsed.path == "/api/recorder/preview":
+            code, mime, body = api_rc_preview(q)
+            is_file = not isinstance(body, bytes)
+            try:
+                size = os.fstat(body.fileno()).st_size if is_file else len(body)
+                self.send_response(code)
+                self.send_header("Content-Type", mime if code == 200 else "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "private, max-age=3600" if code == 200 else "no-store")
+                self.end_headers()
+                if is_file:
+                    shutil.copyfileobj(body, self.wfile, 256 * 1024)
+                else:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            finally:
+                if is_file:
+                    body.close()
+            return
         if parsed.path == "/api/dd/actions":
             return self._json(*api_dd_actions(q))
         if parsed.path == "/api/dd/profile":
             return self._json(*api_dd_profile(q))
+        if parsed.path == "/api/revenue":
+            return self._json(*api_revenue(q))
         if parsed.path == "/api/dd/lives":
             return self._json(*api_dd_lives(q))
         if parsed.path == "/api/dd/fans":
@@ -11548,6 +11977,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_rc_pick(obj))
         if parsed.path == "/api/recorder/open":
             return self._json(*api_rc_open(obj))
+        if parsed.path == "/api/recorder/segments":
+            return self._json(*api_rc_segments(obj))
+        if parsed.path == "/api/recorder/export":
+            return self._json(*api_rc_export(obj))
         if parsed.path == "/api/recorder/name_test":
             return self._json(*api_rc_name_test(obj))
         if parsed.path == "/api/recorder/reveal":

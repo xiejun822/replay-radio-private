@@ -1734,7 +1734,7 @@
   })();
 
   var VIEWS = ['live', 'multi', 'board', 'recorder', 'broadcast', 'schedule',
-               'playlist', 'dynamic', 'weibo', 'dd', 'about', 'settings', 'studio'];
+               'playlist', 'dynamic', 'weibo', 'dd', 'revenue', 'about', 'settings', 'studio'];
   var KEY_MUTED = 'xl_muted';
   var KEY_LOOP = 'xl_loop';         // 循环播放：off / one / list / random（见 state.loop）
   /* 播放进度，按板块分键（`xl_pos_<板块 id>` / `xl_plpos_<板块 id>`）。
@@ -2149,6 +2149,7 @@
   /* 录播「现在看到哪一支的第几秒」。没在播、时间轴是借来的歌单、人正待在直播间/监控室，
      都返回 null —— 这几种情况下 state.cycle 不代表录播的当前位置。 */
   function replayPosNow() {
+    if (rcMode) return null;
     if (state.view === 'broadcast' || state.view === 'multi') return null;
     var s = currentSeg();
     if (!s || state.playlistCycle || state.mediaBase === null) return null;
@@ -2398,13 +2399,14 @@
         // 表现为「切完清晰度停在 0 秒不动」。
         var done = false;
         var finish = function () {
-          if (done) return;
+          if (done || rcMode || state.loadingKey !== key) return;
           done = true;
           state.loading = false;
           el.player.play().catch(function () { /* 浏览器可能要求手势 */ });
         };
         var onReady = function () {
           el.player.removeEventListener('loadedmetadata', onReady);
+          if (rcMode || state.loadingKey !== key) return;
           try { el.player.currentTime = seekTo; } catch (e) { /* 忽略 */ }
           el.player.addEventListener('seeked', function onSeeked() {
             el.player.removeEventListener('seeked', onSeeked);
@@ -2456,6 +2458,7 @@
   }
 
   function loadMedia(seg, seekTo, anchor) {
+    if (rcMode) return;
     if (state.offline) return;
     var key = seg.bvid + '#' + seg.page + '#' + state.qn;
     // 同一期刚开始加载就别推倒重来 —— 用户「点了没反应，再点一次」很常见，
@@ -2569,6 +2572,7 @@
   }
 
   function applyPlayer(force) {
+    if (rcMode) return;
     // 直播间 / 监控室都不放回放：前者用同一个 <video> 放直播流，后者自己拉 4 路。
     // 这里是唯一的咽喉 —— 扫码登录成功、切回标签页（visibilitychange）、
     // 播放出错后的重试定时器、退出登录、点列表换歌，都会绕到这儿来，
@@ -2737,7 +2741,7 @@
       + '<td class="col-cat"><span class="tag t-' + p.category + '">' + p.category + '</span></td>'
       + '<td class="col-dur mono">' + fmtDur(p.duration) + '</td>'
       + '<td class="col-dm mono">' + fmtNum(p.dm_total) + '</td>'
-      + '<td class="col-act"><button class="play-btn" data-play="' + p.bvid + '">播放</button></td>'
+      + '<td class="col-act"><button class="play-btn" data-play="' + p.bvid + '">播放</button> <button class="rc-mini" data-library-bv="' + esc(p.bvid) + '">分段</button></td>'
       + '</tr>';
   }
 
@@ -4207,8 +4211,8 @@
       return;
     }
     if (!el.player || !isFinite(el.player.duration)) return;
-    el.player.currentTime = Math.min(el.player.duration,
-                                     Math.max(0, el.player.currentTime + d));
+    el.player.currentTime = Math.min(rcWindow ? rcWindow.end : el.player.duration,
+                                     Math.max(rcWindow ? rcWindow.start : 0, el.player.currentTime + d));
   }
 
   // 用 e.code（物理键位）而不是 e.key：切换输入法 / 大小写也不会变
@@ -5266,6 +5270,7 @@
     closeLampPanel();          // 切页时浮层不要悬在半空（它挂在 header 外，不会随内容消失）
     if (typeof emojiClose === 'function') emojiClose();
     var prev = state.view;
+    if (prev === 'live' && name !== 'live' && rcMode) rcLeaveMedia(name !== 'broadcast' && name !== 'multi');
     /* 播放器只有一个：歌单要借走时间轴，直播间 / 监控室要抢走 <video>。
        去这几个页面之前先把录播看到的位置记下来（state.view 此刻还是旧值，
        replayPosNow 的守卫才判得对），回来时 resumeReplay / rebuildCycle 会接上。 */
@@ -5316,11 +5321,14 @@
     /* DD 板块自己也要一个 class：它整块全宽、播放器缩到后台。
        ⚠️ body 上只有这种**特例 class**，没有通用的 view-<name>（踩过一次）。 */
     document.body.classList.toggle('view-dd', name === 'dd');
+    document.body.classList.toggle('view-revenue', name === 'revenue');
+    if (name === 'revenue') { bindRevenue(); hideBootVeil(); }
     document.body.classList.toggle('view-recorder', name === 'recorder');
     document.body.classList.toggle('view-studio', name === 'studio');
     if (name === 'studio') {
       var frame = document.getElementById('studio-frame');
-      if (prev !== 'studio') frame.dataset.returnView = '#/' + (prev || 'live');
+      if (prev !== 'studio') frame.dataset.returnView = prev === 'live' && !rcQ('library-local').hidden
+        ? '#/live?source=local' : '#/' + (prev || 'live');
       var clip = new URLSearchParams(location.hash.split('?')[1] || '').get('clip');
       var source = clip ? '/studio?clip=' + encodeURIComponent(clip) : '/studio';
       if (frame.getAttribute('src') !== source) {
@@ -5400,6 +5408,7 @@
     }
     /* 录播姬：进来才开始轮询。录制在后端跑，前端只是在看状态 —— 离开就停，
        省得在别的板块每秒发两个请求。 */
+    if (name === 'live') rcShowLibrary();
     if (name === 'recorder') rcEnter();
     if (prev === 'recorder' && name !== 'recorder') rcLeave();
     /* 设置页的「后台应用图标」要显示真实状态：进设置时拉一次录播姬设置 */
@@ -5450,6 +5459,82 @@
       clearInterval(segTimer);
       segTimer = null;
     }
+  }
+
+  function bindRevenue() {
+    var form = document.getElementById('rev-form');
+    if (form.dataset.bound) return;
+    form.dataset.bound = '1';
+    var stations = document.getElementById('rev-stations');
+    var uid = document.getElementById('rev-uid');
+    var month = document.getElementById('rev-month');
+    var status = document.getElementById('rev-status');
+    var result = document.getElementById('rev-result');
+    var data, request = 0;
+    STATIONS.forEach(function (s) {
+      if (s.mid) stations.add(new Option(s.name || s.mid, String(s.mid)));
+    });
+    var current = findStation(ST) || STATIONS.find(function (s) { return s.main; });
+    if (current && current.mid) uid.value = stations.value = String(current.mid);
+
+    function money(cents) {
+      return '¥' + (cents / 100).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    }
+    function render() {
+      var rows = data.rows.filter(function (r) { return r.time.startsWith(month.value); });
+      var known = rows.filter(function (r) { return r.cents !== null; });
+      var total = known.reduce(function (sum, r) { return sum + r.cents; }, 0);
+      document.getElementById('rev-summary').textContent = rows.length
+        ? rows.length + ' 场 · 已记录流水 ' + (known.length ? money(total) : '暂无数据')
+          + (known.length < rows.length ? ' · ' + (rows.length - known.length) + ' 场缺少金额' : '')
+        : '暂无已结束的场次记录';
+      document.getElementById('rev-rows').innerHTML = rows.map(function (r) {
+        return '<tr><td>' + esc(r.time) + '</td><td>' + esc(r.title)
+          + (r.partial ? ' <small>（收录不完整）</small>' : '') + '</td><td>'
+          + (r.cents === null ? '暂无数据' : money(r.cents)) + '</td></tr>';
+      }).join('');
+    }
+    async function query() {
+      var serial = ++request;
+      var mid = uid.value.trim();
+      result.hidden = true;
+      status.textContent = '正在查询弹幕库…';
+      try {
+        var response = await fetch('/api/revenue?uid=' + encodeURIComponent(mid));
+        var d = await response.json();
+        if (serial !== request) return;
+        if (!response.ok || d.error) throw new Error(d.error || '查询失败');
+        data = d;
+        var months = Array.from(new Set(d.rows.map(function (r) { return r.time.slice(0, 7); })));
+        month.replaceChildren(new Option('全部已载入场次', ''));
+        months.forEach(function (m) { month.add(new Option(m, m)); });
+        if (months.length) month.value = months[0];
+        document.getElementById('rev-name').textContent = d.name;
+        document.getElementById('rev-source').href = 'https://danmakus.com/channel/' + mid;
+        var board = document.getElementById('rev-board');
+        board.hidden = !/^[1-9]\d*$/.test(d.room);
+        if (!board.hidden) board.href = 'https://vtb.xn--suki-uf1gk54ba.cn/sessions?roomid=' + encodeURIComponent(d.room);
+        status.textContent = d.more ? '来源还有更早记录，合计仅包含已载入的场次。' : '';
+        render();
+        result.hidden = false;
+      } catch (error) {
+        if (serial === request) status.textContent = error.message;
+      }
+    }
+    form.addEventListener('submit', function (e) { e.preventDefault(); query(); });
+    month.addEventListener('change', render);
+    stations.addEventListener('change', function () {
+      uid.value = stations.value;
+      if (uid.value) query();
+      else { ++request; result.hidden = true; status.textContent = ''; uid.focus(); }
+    });
+    uid.addEventListener('input', function () {
+      ++request;
+      result.hidden = true;
+      status.textContent = '';
+      stations.value = uid.value;
+    });
+    if (uid.value) query();
   }
 
   function route() {
@@ -6825,7 +6910,61 @@
 
   function rcQ(id) { return document.getElementById(id); }
 
+  function rcLocalRoute() {
+    return location.hash.split('?')[0] === '#/live'
+      && new URLSearchParams(location.hash.split('?')[1]).get('source') === 'local';
+  }
+
+  function rcShowLibrary() {
+    var local = rcLocalRoute();
+    rcQ('library-local').hidden = !local;
+    rcQ('library-online').hidden = local;
+    ['local', 'online'].forEach(function (key) {
+      var active = (key === 'local') === local;
+      var tab = rcQ('library-' + key + '-tab');
+      tab.className = 'btn small ' + (active ? 'primary' : 'ghost');
+      if (active) tab.setAttribute('aria-current', 'page');
+      else tab.removeAttribute('aria-current');
+    });
+    if (!local && rcRecording) rcLeaveMedia(true);
+    if (rcChapterSource && Boolean(rcChapterSource.path) !== local) {
+      if (rcMode === 'preview') rcLeaveMedia(true);
+      rcChapterSource = null;
+      rcQ('rc-chapters').hidden = true;
+    }
+    if (local) {
+      hideBootVeil();
+      rcLoadLibraryFiles();
+    }
+  }
+
+  var rcFilesRequest = 0;
+  async function rcLoadLibraryFiles() {
+    var request = ++rcFilesRequest;
+    try {
+      var response = await fetch('/api/recorder/files', {cache: 'no-store'});
+      var files = await response.json();
+      if (request !== rcFilesRequest || state.view !== 'live' || !rcLocalRoute()) return;
+      if (!response.ok || !Array.isArray(files.files)) throw new Error(files.error || '读取失败');
+      rcState.files = files;
+      rcPaintFiles(rcState.data, files);
+      var playable = files.files.filter(function (f) { return !f.recording && f.size > 0; });
+      if (rcRecording && playable.some(function (f) { return f.path === rcRecording.path; })) return;
+      if (rcMode === 'preview') return;
+      if (playable.length) rcPlayRecording(playable[0]);
+      else {
+        rcLeaveMedia(true);
+        rcQ('rc-play-note').textContent = '暂无可播放的本地录像，右侧使用 B 站回放。';
+      }
+    } catch (error) {
+      if (request !== rcFilesRequest || !rcLocalRoute() || state.view !== 'live') return;
+      el.rcFilesStat.textContent = '';
+      el.rcFiles.textContent = '无法读取录像目录：' + error.message;
+    }
+  }
+
   function rcSetTab(tab) {
+    if (tab === 'files') { location.hash = '#/live?source=local'; return; }
     if (tab === 'log' && !rcState.showLog) tab = 'rooms';
     rcState.tab = RC_TABS.indexOf(tab) >= 0 ? tab : 'rooms';
     RC_TABS.forEach(function (k) {
@@ -6931,17 +7070,6 @@
       + '</div></div>';
   }
 
-  function rcAddHtml() {
-    return '<div class="rc-add">'
-      + '<b>＋ 添加房间</b>'
-      + '<div class="rc-add-row">'
-      + '<input class="rc-input" id="rc-new" type="text" spellcheck="false"'
-      + ' placeholder="房间号或房间链接" aria-label="房间号或直播间链接" autocomplete="off">'
-      + '<button class="btn small primary" id="rc-new-ok" type="button">确定</button>'
-      + '</div>'
-      + '<span class="rc-ids">也可以直接填主播 UID</span></div>';
-  }
-
   function rcPaintRooms(d) {
     var box = el.rcGrid;
     if (!box) return;
@@ -6949,7 +7077,8 @@
     var sig = rooms.map(function (r) { return r.room; }).join(',') + '|' + rcState.sort;
     if (box.getAttribute('data-sig') !== sig) {
       box.setAttribute('data-sig', sig);
-      box.innerHTML = rooms.map(rcRoomHtml).join('') + rcAddHtml();
+      box.querySelectorAll('.rc-room').forEach(function (card) { card.remove(); });
+      rcQ('rc-add-form').insertAdjacentHTML('beforebegin', rooms.map(rcRoomHtml).join(''));
       bindFaceFallback(box);
     }
     rooms.forEach(function (r) {
@@ -7037,9 +7166,321 @@
       return '<div class="rc-file"><span class="nm" title="' + esc(x.file) + '">'
         + esc(x.file) + '</span><span class="sz">' + rcSize(x.size) + '</span>'
         + '<span class="tm">' + esc(rcStamp(x.mtime)) + '</span>'
-        + '<span class="op"><button class="rc-mini" type="button" data-reveal="'
+        + '<span class="op"><button class="rc-mini" type="button" data-recording="' + esc(x.path)
+        + '"' + (x.recording || !x.size ? ' disabled' : '') + '>播放</button><button class="rc-mini" type="button" data-segment="' + esc(x.path)
+        + '"' + (x.recording ? ' disabled>录制中' : '>分段') + '</button>'
+        + '<button class="rc-mini" type="button" data-reveal="'
         + esc(x.path || '') + '">定位</button></span></div>';
     }).join('');
+  }
+
+  var rcChapterSource = null;
+  var rcExporting = false;
+
+  function rcPreviewUrl(source, number, mode) {
+    var seg = source.segments[number - 1];
+    var query = source.path ? {path: source.path, version: source.version, segment: number}
+      : {bvid: source.bvid, cid: seg.cid, start: seg.start, end: seg.end};
+    query.mode = mode;
+    return '/api/recorder/preview?' + new URLSearchParams(query);
+  }
+
+  var rcPreviewRequest = null;
+  var rcPreviewBlob = '';
+
+  var rcMode = '';
+  var rcRecording = null;
+  var rcWindow = null;   // 本地预览在整场录像中的起止秒数
+  var rcUnplayable = new Set();
+
+  function rcClaimMedia(mode) {
+    if (!rcMode) {
+      state.replayMemo = replayPosNow() || state.replayMemo;
+      state.loadingKey = null;
+      state.playingKey = null;
+      state.mediaBase = null;
+      state.loading = false;
+      destroyDash();
+    }
+    if (rcPreviewRequest) rcPreviewRequest.abort();
+    rcPreviewRequest = null;
+    if (rcPreviewBlob) URL.revokeObjectURL(rcPreviewBlob);
+    rcPreviewBlob = '';
+    rcWindow = null;
+    rcMode = mode;
+    document.body.classList.add('rc-library-playing');
+    el.player.pause();
+  }
+
+  function rcLeaveMedia(resume) {
+    if (!rcMode) return;
+    rcClaimMedia('');
+    rcRecording = null;
+    rcQ('rc-preview').hidden = true;
+    document.body.classList.remove('rc-library-playing');
+    el.player.removeAttribute('src');
+    el.player.load();
+    if (resume) resumeReplay();
+  }
+
+  function rcMediaUrl(path) {
+    return '/api/recorder/media?' + new URLSearchParams({path: path});
+  }
+
+  function rcStartVideo() {
+    el.player.play().catch(function (error) {
+      if (error.name === 'NotAllowedError' && rcMode) {
+        el.player.muted = true;
+        el.player.play().catch(function () {});
+      }
+    });
+  }
+
+  function rcPlayRecording(file, at, paused) {
+    rcClaimMedia('file');
+    rcRecording = file;
+    rcQ('rc-preview').hidden = true;
+    rcQ('rc-play-note').textContent = '本地播放 · ' + file.file;
+    el.pvTitle.textContent = file.file;
+    var url = rcMediaUrl(file.path);
+    if (el.player.getAttribute('src') !== url) el.player.src = url;
+    el.player.currentTime = at || 0;
+    if (Number.isFinite(el.player.duration)) el.ctrlDur.textContent = fmtClock(el.player.duration);
+    if (!paused) rcStartVideo();
+  }
+
+  function rcEndPreview() {
+    if (rcMode !== 'preview') return;
+    if (rcRecording && rcLocalRoute()) rcPlayRecording(rcRecording, rcRecording.at, rcRecording.paused);
+    else rcLeaveMedia(true);
+  }
+
+  async function rcPlayPreview() {
+    if (rcMode === 'file' && rcRecording) {
+      rcRecording.at = el.player.currentTime;
+      rcRecording.paused = el.player.paused;
+    }
+    rcClaimMedia('preview');
+    var dialog = rcQ('rc-preview'), video = el.player;
+    dialog.hidden = false;
+    if (!rcExporting) rcQ('rc-preview-export-status').textContent = '';
+    var n = Number(dialog.dataset.segment), range = rcChapterSource.segments[n - 1];
+    var mode = rcQ('rc-preview-position').value;
+    var length = mode === 'full' ? range.end - range.start : Math.min(12, range.end - range.start);
+    var start = range.start;
+    if (mode === 'middle') start += (range.end - start - length) / 2;
+    if (mode === 'end') start = range.end - length;
+    dialog.dataset.offset = start;
+    rcSetMarkReady(false);
+    rcShowTrim(range);
+    rcQ('rc-preview-title').textContent = '第 ' + n + ' 段 · ' + fmtClock(start) + ' – ' + fmtClock(start + length);
+    var note = rcQ('rc-preview-status');
+    el.pvTitle.textContent = rcQ('rc-preview-title').textContent;
+    if (rcChapterSource.path) {
+      rcWindow = {start: start, end: start + length};
+      var localUrl = rcMediaUrl(rcChapterSource.path);
+      if (video.getAttribute('src') !== localUrl) video.src = localUrl;
+      video.currentTime = start;
+      rcSetMarkReady(video.readyState >= 2);
+      note.textContent = '';
+      el.ctrlDur.textContent = fmtClock(length);
+      rcStartVideo();
+      return;
+    }
+    video.removeAttribute('src');
+    video.load();
+    var url = rcPreviewUrl(rcChapterSource, n, mode);
+    note.textContent = mode === 'full' ? '正在生成整段预览…' : '正在读取预览…';
+    var request = new AbortController();
+    rcPreviewRequest = request;
+    try {
+      var response = await fetch(url, {signal: request.signal});
+      if (!response.ok) throw new Error(await response.text() || '读取录像失败');
+      var blob = await response.blob();
+      if (request.signal.aborted || dialog.hidden) return;
+      rcPreviewBlob = URL.createObjectURL(blob);
+      video.src = rcPreviewBlob;
+    } catch (error) {
+      if (!request.signal.aborted) note.textContent = '预览失败：' + error.message;
+      return;
+    }
+    rcStartVideo();
+  }
+
+  function rcSetMarkReady(ready) {
+    rcQ('rc-mark-start').disabled = !ready;
+    rcQ('rc-mark-end').disabled = !ready;
+  }
+
+  function rcShowTrim(seg) {
+    rcQ('rc-trim-range').textContent = (seg.from ?? seg.start) + ' – ' + (seg.to ?? seg.end) + ' 秒';
+  }
+
+  function rcMarkTrim(isStart) {
+    var dialog = rcQ('rc-preview'), index = Number(dialog.dataset.segment) - 1;
+    var seg = rcChapterSource.segments[index];
+    var head = (rcWindow ? 0 : Number(dialog.dataset.offset)) + el.player.currentTime;
+    var at = Math.max(seg.start, Math.min(seg.end, Math.round(head * 1000) / 1000));
+    var from = isStart ? at : (seg.from ?? seg.start);
+    var to = isStart ? (seg.to ?? seg.end) : at;
+    var status = rcQ('rc-preview-status');
+    if (from >= to) { status.textContent = '终点须晚于起点。'; return; }
+    seg.from = from;
+    seg.to = to;
+    status.textContent = '';
+    rcShowTrim(seg);
+    rcQ('rc-chapter-list').querySelectorAll('[data-range]')[index].textContent = from + ' – ' + to + ' 秒';
+  }
+
+  function rcRenderChapters(source) {
+    rcQ('rc-chapter-list').innerHTML = source.segments.map(function (seg, i) {
+      var n = i + 1;
+      var thumb = source.path ? '<img loading="lazy" alt="" src="' + esc(rcPreviewUrl(source, n, 'frame')) + '">' : '';
+      return '<div class="rc-chapter-row"><button type="button" class="rc-preview-thumb" data-preview="' + n
+        + '" aria-label="预览第 ' + n + ' 段">' + thumb + '<span>▶ 预览</span></button>'
+        + '<label><input type="checkbox" value="' + i + '"> ' + (seg.page ? 'P' + esc(seg.page) + ' · ' : '')
+        + '第 ' + n + ' 段 · <span data-range>' + fmtClock(seg.start) + ' – ' + fmtClock(seg.end)
+        + '</span></label></div>';
+    }).join('');
+    rcQ('rc-range-on').checked = false;
+    rcQ('rc-custom-range').hidden = !source.path;
+    rcQ('rc-range-start').value = 0;
+    rcQ('rc-range-end').value = Math.min(source.duration, 3600);
+    rcQ('rc-chapter-dir').value = store.get('xl_clip_dir', '');
+    rcQ('rc-chapter-options').hidden = false;
+  }
+
+  function rcOnlineChapters(bvid) {
+    if (rcExporting) { pvToast('请等本批导出完成'); return; }
+    var program = state.all.find(function (p) { return p.bvid === bvid; });
+    if (!program) return;
+    rcEndPreview();
+    var source = {bvid: bvid, title: program.title, duration: program.duration, segments: []};
+    program.parts.forEach(function (part) {
+      (segmentsOf(part.cid) || []).forEach(function (seg) {
+        var start = Math.max(0, Number(seg.start)), end = Math.min(part.duration, Number(seg.end));
+        if (end > start) source.segments.push({start: start, end: end, cid: part.cid, page: part.page});
+      });
+    });
+    rcChapterSource = source;
+    rcQ('rc-chapter-title').textContent = program.title;
+    rcQ('rc-chapters').hidden = false;
+    rcRenderChapters(source);
+    rcQ('rc-chapter-note').textContent = source.segments.length ? '共 ' + source.segments.length + ' 段'
+      : '这场回放还没有分段，可在 B 站回放列表上方点「更新数据」。';
+    rcQ('rc-chapters').scrollIntoView({block: 'nearest'});
+  }
+
+  async function rcOpenChapters(path) {
+    if (rcExporting) { pvToast('请等本批导出完成'); return; }
+    if (rcMode === 'preview') rcEndPreview();
+    var file = rcState.files.files.find(function (f) { return f.path === path; });
+    if (file && (!rcRecording || rcRecording.path !== path)) rcPlayRecording(file);
+    var source = {path: path};
+    rcChapterSource = source;
+    var note = rcQ('rc-chapter-note');
+    rcQ('rc-chapter-title').textContent = '本场分段 · ' + path.split(/[\\/]/).pop();
+    rcQ('rc-chapter-options').hidden = true;
+    rcQ('rc-chapters').hidden = false;
+    rcQ('rc-chapters').scrollIntoView({block: 'nearest'});
+    note.textContent = '正在读取录像…';
+    try {
+      var poll = false;
+      while (rcChapterSource === source) {
+        var d = await postJSON('/api/recorder/segments', {path: path, poll: poll});
+        if (rcChapterSource !== source) return;
+        if (d.error) throw new Error(d.error);
+        if (!d.running) {
+          source.version = d.version;
+          source.segments = d.segments.map(function (pair) { return {start: pair[0], end: pair[1]}; });
+          source.duration = d.duration;
+          rcRenderChapters(source);
+          note.textContent = '录像时长 ' + fmtClock(d.duration) + ' · ' + (d.segments.length
+            ? '识别到 ' + d.segments.length + ' 段，请勾选要导出的片段。'
+            : '未识别到歌曲段落，可以勾选「自定时间」导出。');
+          return;
+        }
+        note.textContent = '正在分析录播音频 · ' + d.percent + '%';
+        poll = true;
+        await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+      }
+    } catch (e) {
+      if (rcChapterSource === source) note.textContent = '分段失败：' + e.message;
+    }
+  }
+
+  async function rcExportChapters(index, openStudio) {
+    var source = rcChapterSource;
+    if (rcExporting || !source || !source.segments) return;
+    var note = rcQ('rc-chapter-note');
+    function report(message) {
+      note.textContent = message;
+      if (rcMode === 'preview') rcQ('rc-preview-export-status').textContent = message;
+    }
+    var selected = index != null ? [index] : Array.from(rcQ('rc-chapter-list').querySelectorAll(':checked'),
+      function (input) { return Number(input.value); });
+    if (openStudio && !selected.length && rcMode === 'preview' && !rcQ('rc-range-on').checked) {
+      selected = [Number(rcQ('rc-preview').dataset.segment) - 1];
+    }
+    var items = selected.map(function (i) {
+      var seg = source.segments[i];
+      return {n: i + 1, start: seg.from ?? seg.start, end: seg.to ?? seg.end,
+        bvid: source.bvid, cid: seg.cid, title: source.title};
+    });
+    if (source.path && index == null && rcQ('rc-range-on').checked) {
+      var a = rcQ('rc-range-start').valueAsNumber, b = rcQ('rc-range-end').valueAsNumber;
+      if (!(a >= 0 && b > a && b <= source.duration)) {
+        report('请填写录像时长内的起止秒数，终点须晚于起点。');
+        return;
+      }
+      items.push({n: source.segments.length + 1, start: a, end: b});
+    }
+    if (!items.length) { report('请先预览一段，或勾选要导出的片段。'); return; }
+    if (openStudio && items.length !== 1) { report('请选一段送去歌切。'); return; }
+    if (items.some(function (it) { return it.end - it.start > 3600; })) {
+      var message = '每个导出片段最长 60 分钟，请缩短裁剪范围。';
+      report(message);
+      return;
+    }
+    if (rcMode === 'preview' && openStudio) el.player.pause();
+    rcExporting = true;
+    var buttons = ['rc-chapter-export', 'rc-chapter-studio', 'rc-trim-export', 'rc-trim-studio'].map(rcQ);
+    buttons.forEach(function (button) { button.disabled = true; });
+    var action = rcQ(index != null ? (openStudio ? 'rc-trim-studio' : 'rc-trim-export')
+      : (openStudio ? 'rc-chapter-studio' : 'rc-chapter-export'));
+    var label = action.textContent;
+    action.textContent = openStudio ? '正在准备歌切…' : '正在导出…';
+    report(openStudio ? '正在保存第 ' + items[0].n + ' 段，完成后自动打开歌切…' : '正在提交导出…');
+    try {
+      var batch = await postJSON(source.path ? '/api/recorder/export' : '/api/clip/start', {path: source.path, version: source.version,
+        items: items, dir: rcQ('rc-chapter-dir').value.trim()});
+      if (!batch.batchId) throw new Error(batch.error || '服务未返回导出任务，请重新提交');
+      rcQ('rc-chapter-dir').value = batch.dir;
+      store.set('xl_clip_dir', batch.dir);
+      while (true) {
+        var d = await fetch('/api/clip/status').then(function (r) { return r.json(); });
+        if (d.batchId !== batch.batchId) throw new Error('导出队列已切换，请查看输出目录');
+        if (!d.running) {
+          var ok = d.done.filter(function (x) { return x.ok; });
+          var bad = d.done.filter(function (x) { return !x.ok; });
+          var reused = ok.filter(function (x) { return x.reused; }).length;
+          report('新保存 ' + (ok.length - reused) + ' 段，复用 ' + reused + ' 段 · ' + d.dir
+            + (bad.length ? '；失败 ' + bad.length + ' 段：' + bad[0].error : ''));
+          if (openStudio && ok.length && ok[0].studioId) {
+            openExportedStudio(ok[0].studioId, state.view === 'live' && rcChapterSource === source);
+          }
+          return;
+        }
+        report((d.stage || '正在准备') + ' · ' + d.idx + '/' + d.total
+          + (Number.isFinite(d.percent) ? ' · ' + d.percent + '%' : '') + (openStudio ? ' · 保存后打开歌切' : ''));
+        await new Promise(function (resolve) { setTimeout(resolve, 800); });
+      }
+    } catch (e) { report('导出失败：' + e.message); }
+    finally {
+      rcExporting = false;
+      buttons.forEach(function (button) { button.disabled = false; });
+      action.textContent = label;
+    }
   }
 
   function rcPaintLog(d) {
@@ -7147,23 +7588,35 @@
     rcPaintRooms(d);
     rcPaintNav(d);
     rcPaintMeta(d);
-    rcPaintFiles(d, rcState.files);
     rcPaintLog(d);
     rcPaintSettings(d);
     rcApplyUI();
   }
 
+  var rcStateRequest = 0;
+  var rcStatePainted = 0;
+  var rcFilesLoading = false;
+
   function rcLoad() {
     if (state.view !== 'recorder') return;
+    var request = ++rcStateRequest;
     fetch('/api/recorder/state').then(function (r) { return r.json(); })
       .then(function (d) {
-        if (!d || d.error) return;
+        if (!d || d.error || request < rcStatePainted || state.view !== 'recorder') return;
+        rcStatePainted = request;
         rcState.data = d;
         rcState.at = Date.now();
+        rcPaint();
+        if (rcFilesLoading) return;
+        rcFilesLoading = true;
         return fetch('/api/recorder/files').then(function (r) { return r.json(); })
-          .then(function (f) { rcState.files = f || null; });
+          .then(function (f) {
+            if (!f || !Array.isArray(f.files)) return;
+            rcState.files = f;
+            rcPaintFiles(rcState.data, f);
+            if (el.rcNavFiles) el.rcNavFiles.textContent = String(f.total);
+          }).finally(function () { rcFilesLoading = false; });
       })
-      .then(function () { rcPaint(); })
       .catch(function () { /* 下一轮会重试 */ });
   }
 
@@ -7216,13 +7669,29 @@
     });
   }
 
-  function rcAdd() {
-    var inp = rcQ('rc-new');
-    var v = inp ? inp.value.trim() : '';
-    if (!v) { if (inp) inp.focus(); return; }
-    rcPost('/api/recorder/add', { input: v }).then(function (ok) {
-      if (ok && inp) inp.value = '';
-    });
+  async function rcAdd(event) {
+    event.preventDefault();
+    var input = rcQ('rc-new'), button = rcQ('rc-new-ok'), note = rcQ('rc-add-status');
+    if (button.disabled) return;
+    var value = input.value.trim();
+    if (!value) {
+      note.textContent = '请输入房间号、直播间链接或主播 UID。';
+      input.focus();
+      return;
+    }
+    button.disabled = true;
+    note.textContent = '正在查询房间…';
+    try {
+      var d = await postJSON('/api/recorder/add', {input: value});
+      if (!d.ok) throw new Error(d.error || '本地服务未能添加房间');
+      if (input.value.trim() === value) input.value = '';
+      note.textContent = '已添加 ' + (d.name || d.room) + '（房间 ' + d.room + '）';
+      rcLoad();
+    } catch (err) {
+      note.textContent = '添加失败：' + err.message;
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function rcToggle(room, enabled) {
@@ -7281,10 +7750,10 @@
 
   function bindRecorder() {
     if (el.rcGrid) {
+      rcQ('rc-add-form').addEventListener('submit', rcAdd);
       el.rcGrid.addEventListener('click', function (e) {
         var b = e.target.closest ? e.target.closest('button') : null;
         if (!b) return;
-        if (b.id === 'rc-new-ok') { rcAdd(); return; }
         var card = b.closest('.rc-room');
         if (!card) return;
         var room = card.getAttribute('data-room');
@@ -7300,12 +7769,6 @@
           if (window.confirm('删除这个房间？已经录好的文件不会被删除。')) {
             rcPost('/api/recorder/remove', { room: room });
           }
-        }
-      });
-      el.rcGrid.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter' && e.target && e.target.id === 'rc-new') {
-          e.preventDefault();
-          rcAdd();
         }
       });
     }
@@ -7476,23 +7939,78 @@
       rooms.forEach(function (r) { if (r.enabled) rcPost('/api/recorder/stop', { room: r.room }); });
     });
     if (el.rcFiles) {
+      rcQ('library-refresh').addEventListener('click', rcLoadLibraryFiles);
+      rcQ('rc-chapter-export').addEventListener('click', function () { rcExportChapters(); });
+      rcQ('rc-chapter-studio').addEventListener('click', function () { rcExportChapters(null, true); });
+      rcQ('rc-mark-start').onclick = function () { rcMarkTrim(true); };
+      rcQ('rc-mark-end').onclick = function () { rcMarkTrim(false); };
+      rcQ('rc-trim-export').onclick = function () { rcExportChapters(Number(preview.dataset.segment) - 1, false); };
+      rcQ('rc-trim-studio').onclick = function () { rcExportChapters(Number(preview.dataset.segment) - 1, true); };
+      var preview = rcQ('rc-preview'), video = el.player;
+      rcQ('rc-chapter-list').addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-preview]');
+        if (!btn) return;
+        preview.dataset.segment = btn.dataset.preview;
+        rcQ('rc-preview-position').value = 'full';
+        rcPlayPreview();
+        if (el.playerBox.getBoundingClientRect().top >= innerHeight) el.playerBox.scrollIntoView({block: 'start'});
+      });
+      rcQ('rc-preview-position').addEventListener('change', rcPlayPreview);
+      function previewReady() {
+        if (rcMode !== 'preview' || !video.getAttribute('src')) return;
+        rcSetMarkReady(true);
+        rcQ('rc-preview-status').textContent = '';
+      }
+      video.addEventListener('loadeddata', previewReady);
+      video.addEventListener('seeked', previewReady);
+      video.addEventListener('error', function () {
+        if (!video.error || !video.getAttribute('src')) return;
+        if (rcMode === 'preview') {
+          rcSetMarkReady(false);
+          rcQ('rc-preview-status').textContent = '这段画面读取失败，请重新选择预览。';
+        } else if (rcMode === 'file') {
+          rcUnplayable.add(rcRecording.path);
+          var next = (rcState.files.files || []).find(function (f) {
+            return !f.recording && f.size && !rcUnplayable.has(f.path);
+          });
+          if (next) rcPlayRecording(next);
+          else {
+            rcLeaveMedia(true);
+            rcQ('rc-play-note').textContent = '本地录像读取失败，右侧使用 B 站回放。';
+          }
+        }
+      });
+      rcQ('rc-preview-close').addEventListener('click', rcEndPreview);
       el.rcFiles.addEventListener('click', function (e) {
+        var play = e.target.closest('[data-recording]');
+        if (play) {
+          var file = rcState.files.files.find(function (f) { return f.path === play.dataset.recording; });
+          if (file) rcPlayRecording(file);
+          return;
+        }
+        var segment = e.target.closest('[data-segment]');
+        if (segment) { rcOpenChapters(segment.dataset.segment); return; }
         var b = e.target.closest ? e.target.closest('[data-reveal]') : null;
         if (!b) return;
         rcPost('/api/recorder/reveal', { path: b.getAttribute('data-reveal') });
       });
     }
-    if (el.rcPick) el.rcPick.addEventListener('click', function () {
-      fetch('/api/recorder/pick', { method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: '{}' })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (d && d.dir) {
-            if (el.rcDir) el.rcDir.value = d.dir;
-            rcSaveSettings({ dir: d.dir }, 'dir');
-          }
-        }).catch(function (e) { pvToast('选目录失败：' + e); });
+    if (el.rcPick) el.rcPick.addEventListener('click', async function () {
+      var btn = el.rcPick;
+      btn.disabled = true;
+      btn.textContent = '正在选择…';
+      try {
+        var d = await postJSON('/api/recorder/pick', {});
+        if (d.error) throw new Error(d.error);
+        if (d.cancelled) return;
+        if (!d.dir) throw new Error('未收到所选目录');
+        if (await rcSaveSettings({dir: d.dir}, 'dir')) el.rcDir.value = d.dir;
+      } catch (err) {
+        pvToast('选择目录失败：' + err.message + '。也可以直接输入路径。');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '选择…';
+      }
     });
   }
 
@@ -7806,6 +8324,15 @@
     });
   }
 
+  function openExportedStudio(id, fromLibrary) {
+    var target = '#/studio?clip=' + encodeURIComponent(id);
+    document.querySelector('.tab[data-view="studio"]').hash = target;
+    if (fromLibrary || state.view === 'studio') {
+      if (location.hash === target) rcQ('studio-frame').src = '/studio?clip=' + encodeURIComponent(id);
+      else location.hash = target;
+    }
+  }
+
   function clipPoll(batchId, openStudio) {
     fetch('/api/clip/status').then(function (r) { return r.json(); }).then(function (d) {
       if (d.batchId !== batchId) throw new Error('切片任务已变更，请重新选择片段');
@@ -7835,9 +8362,7 @@
       state.clipCovers = ok;
       renderClipCovers();
       if (ok.length && !bad.length && ok[0].studioId) {
-        if (openStudio && state.view === 'live') {
-          location.hash = '#/studio?clip=' + encodeURIComponent(ok[0].studioId);
-        }
+        if (openStudio) openExportedStudio(ok[0].studioId, state.view === 'live');
       }
     }).catch(function (err) {
       document.getElementById('clip-progress').hidden = true;
@@ -7908,6 +8433,7 @@
   }
 
   function playProgram(bvid) {
+    if (rcMode) rcLeaveMedia(false);
     ensureInCycle(bvid);
     state.hold = '';          // 用户手点了一期：段末停播的标记作废
     state.heldSeg = -1;
@@ -8004,6 +8530,8 @@
     }, true);
 
     el.rows.addEventListener('click', function (e) {
+      var chapters = e.target.closest('[data-library-bv]');
+      if (chapters) { rcOnlineChapters(chapters.dataset.libraryBv); return; }
       var b = e.target.closest('[data-play]');
       if (b) playProgram(b.getAttribute('data-play'));
     });
@@ -8078,6 +8606,7 @@
     // 清晰度下拉：直播间里它是**直播画质**（原画/蓝光/超清），换挡要重开直播流；
     // 其它页面是回放分辨率，重新取该清晰度的流并从当前位置继续，都不离开本页
     el.quality.addEventListener('change', function () {
+      if (rcMode) return;
       // 值变了先把两块 UI 同步：控制条按钮上的文字、面板里的选中项
       syncQnLabel();
       renderQnList();
@@ -8112,7 +8641,7 @@
 
     // 播放地址有时效，过期或网络抖动时重新取一次，不要让画面卡死
     el.player.addEventListener('error', function () {
-      if (state.offline) return;
+      if (rcMode || !el.player.error || state.offline) return;
       var seg = currentSeg();
       if (!seg) return;
       var k = seg.bvid + '#' + seg.page;
@@ -8351,6 +8880,8 @@
     var seekLock = 0;           // 松手到视频真正跳过去之间，别让 timeupdate 把条拉回原处
     var rafId = 0;
 
+    function ctrlLength() { return rcWindow ? rcWindow.end - rcWindow.start : el.player.duration; }
+    function ctrlTime() { return Math.max(0, el.player.currentTime - (rcWindow ? rcWindow.start : 0)); }
     function canSeek() {
       return !!(el.player && el.player.src
         && isFinite(el.player.duration) && el.player.duration > 0);
@@ -8365,7 +8896,7 @@
       var pct = (r * 100).toFixed(2);
       el.ctrlFilled.style.width = pct + '%';
       el.ctrlDot.style.left = pct + '%';
-      var t = fmtClock(r * el.player.duration);
+      var t = fmtClock(r * ctrlLength());
       el.ctrlCur.textContent = t;
       if (el.ctrlTip) {
         el.ctrlTip.textContent = t;
@@ -8393,7 +8924,7 @@
       }
       if (!canSeek()) return;
       seekLock = Date.now() + 800;
-      try { el.player.currentTime = r * el.player.duration; } catch (e) { /* 忽略 */ }
+      try { el.player.currentTime = (rcWindow ? rcWindow.start : 0) + r * ctrlLength(); } catch (e) { /* 忽略 */ }
       if (resume) {                                    // 拖之前在放：拖完继续放
         var pr = el.player.play();
         if (pr && typeof pr.catch === 'function') pr.catch(function () { /* 等手势 */ });
@@ -8458,6 +8989,7 @@
     el.player.addEventListener('seeking', function () {
       if (el.player.readyState < 3) waitShow();
       // 用户自己动了位置：段末的停播标记作废，否则回拖到段中间也不会再停
+      if (rcMode) return;
       if (state.hold) { state.hold = ''; syncPlayOptions(); }
       state.heldSeg = -1;
     });
@@ -8474,6 +9006,7 @@
          另有一种必须单独处理的情形：媒体本身比标称时长短（B 站给整数秒），
          停住时媒体已经 ended、后面没有可播的内容了 —— 这时光解除 hold 是「按了没反应」，
          得直接推一段。 */
+      if (rcMode) return;
       if (state.hold) {
         var wasEnded = el.player.ended;
         state.hold = '';
@@ -8489,11 +9022,11 @@
       el.ctrlVol.value = el.player.muted ? 0 : el.player.volume;
     });
     el.player.addEventListener('loadedmetadata', function () {
-      if (isFinite(el.player.duration)) el.ctrlDur.textContent = fmtClock(el.player.duration);
+      if (isFinite(el.player.duration)) el.ctrlDur.textContent = fmtClock(ctrlLength());
     });
     function paintNow() {
       if (!isFinite(el.player.duration) || el.player.duration <= 0) return;
-      var r = el.player.currentTime / el.player.duration * 100;
+      var r = Math.min(100, ctrlTime() / ctrlLength() * 100);
       el.ctrlFilled.style.width = r + '%';
       el.ctrlDot.style.left = r + '%';
       try {
@@ -8507,19 +9040,30 @@
       // 拖动中由鼠标决定；松手后到视频真正跳过去之间（seekLock）也别抢，
       // 否则条会先弹回旧位置再跳回来 —— 看起来像「拖不动」。
       if (drag || Date.now() < seekLock) return;
-      el.ctrlCur.textContent = fmtClock(el.player.currentTime);
+      el.ctrlCur.textContent = fmtClock(ctrlTime());
       paintNow();
     });
     el.player.addEventListener('seeked', function () {
       seekLock = 0;
-      el.ctrlCur.textContent = fmtClock(el.player.currentTime);
+      el.ctrlCur.textContent = fmtClock(ctrlTime());
       paintNow();
     });
 
     /* 段边界守卫：timeupdate 约 4 次/秒，比 tick（1 秒）细得多 —— 单集循环若晚 1 秒
        才跳回，用户会先听见下一段的开头。ended 是另一个必须接的信号：媒体比标称时长短，
        位置永远够不到边界。 */
-    el.player.addEventListener('timeupdate', boundaryCheck);
+    el.player.addEventListener('timeupdate', function () {
+      if (rcWindow && !el.player.seeking && !el.player.paused && el.player.currentTime >= rcWindow.end) {
+        el.player.pause();
+        el.player.currentTime = rcWindow.end;
+      }
+      boundaryCheck();
+    });
+    el.player.addEventListener('play', function () {
+      if (rcWindow && (el.player.currentTime >= rcWindow.end || el.player.currentTime < rcWindow.start)) {
+        el.player.currentTime = rcWindow.start;
+      }
+    });
     el.player.addEventListener('ended', boundaryCheck);
 
     el.ctrlVol.value = el.player.muted ? 0 : el.player.volume;
@@ -8894,6 +9438,7 @@
   /* 段边界守卫：tick 每秒才跑一次，靠它判边界会晚最多 1 秒（先播出下一段的声音再跳回）。
      timeupdate 约 4 次/秒，够细且只在真播的时候才有事件。 */
   function boundaryCheck() {
+    if (rcMode) return;
     if (state.view === 'broadcast' || state.view === 'multi') return;
     if (state.playlistCycle) return;         // 歌单每首是独立媒体，交给 ended → plAdvance
     if (!state.cycle || !state.cycle.segments.length) return;
@@ -8959,6 +9504,7 @@
   /* ---------------------------------------------------------- 启动 */
 
   function tick() {
+    if (rcMode) return;
     if (!state.cycle || !state.cycle.segments.length) return;
     if (state.view === 'broadcast' || state.view === 'multi') return;   // 直播/监控室占着播放器，回放的换段逻辑别来抢
     if (state.hold) return;                   // 段末已停住：既不换段，也不改标题
@@ -9141,11 +9687,13 @@
     var box = document.getElementById('onboard');
     if (!box) return;
     box.hidden = false;
-    document.getElementById('ob-open-studio').onclick = function (event) {
-      event.preventDefault();
-      location.hash = '#/studio';
-      location.reload();
-    };
+    ['ob-open-studio', 'ob-open-recorder', 'ob-open-revenue'].forEach(function (id) {
+      document.getElementById(id).onclick = function (event) {
+        event.preventDefault();
+        location.hash = this.hash;
+        location.reload();
+      };
+    });
     var openWall = document.getElementById('ob-open-wall');
     openWall.hidden = !outsideRooms.length;
     openWall.onclick = function () {
@@ -10789,7 +11337,7 @@
       var picked = false;
       try { picked = sessionStorage.getItem(PICK_KEY) === '1'; } catch (e) { /* 隐私模式 */ }
       // 有主播且这个会话已经选过人 → 直接进频道；否则停在选择页
-      if (location.hash.split('?')[0] === '#/studio' || ((list.length || outsideRooms.length) && picked)) initMain();
+      if (rcLocalRoute() || ['#/studio', '#/recorder', '#/revenue'].includes(location.hash.split('?')[0]) || ((list.length || outsideRooms.length) && picked)) initMain();
       else showPicker(!list.length);
     }).catch(function () {
       initMain();                  // 服务不在：按老路子走，让页面自己报「未连接」
@@ -11193,7 +11741,7 @@
     }
 
     // 直播页可直接进入，已选主播可能都没有回放清单。
-    if (location.hash === '#/broadcast' || location.hash.split('?')[0] === '#/studio') route();
+    if (rcLocalRoute() || ['#/broadcast', '#/studio', '#/recorder', '#/revenue'].includes(location.hash.split('?')[0])) route();
 
     if (isMainOnly() && window.PROGRAMS && window.PROGRAMS.programs
         && window.PROGRAMS.programs.length) {
@@ -15105,6 +15653,7 @@
      而实际媒体往往短一点（实测 306.7 秒）—— 播放位置永远差那 0.3 秒够不到段边界，
      表现就是「一首放完卡在结尾不动」。所以用媒体自己的 ended 事件来推进。 */
   function plAdvance() {
+    if (rcMode) return;
     if (!state.playlistCycle || state.view === 'broadcast' || state.view === 'multi') return;
     if (!state.cycle || !state.cycle.segments.length) return;
     var segs = state.cycle.segments;
