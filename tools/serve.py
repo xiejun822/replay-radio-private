@@ -1162,7 +1162,17 @@ def sessdata():
 DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def urlopen(req, timeout):
+def _update_ssl_context():
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return ctx
+
+
+def urlopen(req, timeout, ctx=None):
     """发请求：先直连，直连失败再退回默认 opener（走系统 / 环境代理）。
 
     顺序不能反：真正的故障场景正是「代理配置还在，但代理进程没运行」——
@@ -1170,18 +1180,20 @@ def urlopen(req, timeout):
     连续 4.5 小时全部 502。只信任 urllib 的代理回落是不够的。
     HTTPError 是上游真的回了响应（如 412 风控），不是通道问题，不重试。
     """
+    opener = DIRECT_OPENER if ctx is None else urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
     try:
-        return DIRECT_OPENER.open(req, timeout=timeout)
+        return opener.open(req, timeout=timeout)
     except urllib.error.HTTPError:
         raise
     except Exception:
-        return urllib.request.urlopen(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.38"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.42"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "xiejun822/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -1206,7 +1218,7 @@ def _ver_tuple(s):
 def _update_fetch_json(url, timeout=UPDATE_TIMEOUT):
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "Accept": "application/vnd.github+json"})
-    with urlopen(req, timeout=timeout) as r:
+    with urlopen(req, timeout=timeout, ctx=_update_ssl_context()) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
@@ -1306,7 +1318,7 @@ def _update_download(info):
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         total = int(info.get("size") or 0)
         got = 0
-        with urlopen(req, timeout=120) as r, open(target + ".part", "wb") as f:
+        with urlopen(req, timeout=120, ctx=_update_ssl_context()) as r, open(target + ".part", "wb") as f:
             while True:
                 chunk = r.read(65536)
                 if not chunk:
@@ -5035,13 +5047,24 @@ def api_img(raw):
 
     # 微博图床（sinaimg.cn）不认 B 站 Referer，按域名换一个
     ref = "https://weibo.com/" if "sinaimg.cn" in target else REFERER
-    try:
-        # 没读完（超长响应）时上下文管理器自己会把连接丢掉，不用额外处理
-        with cached_get(target, {"User-Agent": UA, "Referer": ref,
-                                 "Accept": "image/*,*/*"}, 20) as r:
-            ct = r.headers.get("Content-Type") or "image/jpeg"
-            body = r.read(MAX_PROXY_BYTES)
-    except Exception:
+    # 上游偶发抖动（CDN 边缘节点 5xx / 连接被掐）不该让页面直接把头像降级成字母块，
+    # 这里重试一次；仍失败才 502，由前端再做两次带缓存键的重取（见 app.js:bindFaceFallback）。
+    ct, body = "", b""
+    last = None
+    for attempt in range(2):
+        try:
+            # 没读完（超长响应）时上下文管理器自己会把连接丢掉，不用额外处理
+            with cached_get(target, {"User-Agent": UA, "Referer": ref,
+                                     "Accept": "image/*,*/*"}, 20) as r:
+                ct = r.headers.get("Content-Type") or "image/jpeg"
+                body = r.read(MAX_PROXY_BYTES)
+            last = None
+            break
+        except Exception as e:
+            last = e
+            if attempt == 0:
+                time.sleep(0.35)
+    if last is not None:
         return 502, None, None
 
     # 上游给什么类型就回什么类型的话，一个返回 text/html 的目标会在**本机源**上
@@ -6138,7 +6161,7 @@ def _following_people(force=False):
     if (not force and FOLLOW_PEOPLE_CACHE["list"]
             and now - FOLLOW_PEOPLE_CACHE["at"] < FOLLOW_PEOPLE_TTL):
         return list(FOLLOW_PEOPLE_CACHE["list"])
-    uids = _following_uids(force_uids)
+    uids = _following_uids(force)
     batches = [uids[i:i + FOLLOW_BATCH] for i in range(0, len(uids), FOLLOW_BATCH)]
 
     def one(batch):
