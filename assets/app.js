@@ -7379,6 +7379,15 @@
   }
 
   function rcShowTrim(seg) {
+    var cross = rcChapterSource.cross;
+    rcQ('rc-cross-on').checked = Boolean(cross);
+    if (cross) {
+      var first = cross.first, last = cross.last;
+      rcQ('rc-trim-range').textContent = first
+        ? '第 ' + first.n + ' 段 ' + fmtClock(first.at) + ' → ' + (last ? '第 ' + last.n + ' 段 ' + fmtClock(last.at) : '请预览目标段并设为终点')
+        : '请在播放器定位后设为起点';
+      return;
+    }
     rcQ('rc-trim-range').textContent = (seg.from ?? seg.start) + ' – ' + (seg.to ?? seg.end) + ' 秒';
   }
 
@@ -7390,6 +7399,22 @@
     var from = isStart ? at : (seg.from ?? seg.start);
     var to = isStart ? (seg.to ?? seg.end) : at;
     var status = rcQ('rc-preview-status');
+    var cross = rcChapterSource.cross;
+    if (cross) {
+      var point = {n: index + 1, at: at, cid: seg.cid};
+      if (isStart) {
+        cross.first = point;
+        cross.last = null;
+      } else {
+        if (!cross.first) { status.textContent = '请先设为起点。'; return; }
+        if (cross.first.cid !== seg.cid) { status.textContent = '请选择同一个回放分 P 内的终点。'; return; }
+        if (at <= cross.first.at) { status.textContent = '终点须晚于起点。'; return; }
+        cross.last = point;
+      }
+      status.textContent = '';
+      rcShowTrim(seg);
+      return;
+    }
     if (from >= to) { status.textContent = '终点须晚于起点。'; return; }
     seg.from = from;
     seg.to = to;
@@ -7500,6 +7525,11 @@
         return;
       }
       items.push({n: source.segments.length + 1, start: a, end: b});
+    }
+    if (index != null && source.cross) {
+      var first = source.cross.first, last = source.cross.last;
+      if (!first || !last) { report('请先设置跨段裁剪的起点和终点。'); return; }
+      items = [{n: first.n, start: first.at, end: last.at, cid: first.cid, bvid: source.bvid, title: source.title}];
     }
     if (!items.length) { report('请先预览一段，或勾选要导出的片段。'); return; }
     if (openStudio && items.length !== 1) { report('请选一段送去歌切。'); return; }
@@ -8008,6 +8038,11 @@
       rcQ('library-refresh').addEventListener('click', rcLoadLibraryFiles);
       rcQ('rc-chapter-export').addEventListener('click', function () { rcExportChapters(); });
       rcQ('rc-chapter-studio').addEventListener('click', function () { rcExportChapters(null, true); });
+      rcQ('rc-cross-on').onchange = function () {
+        rcChapterSource.cross = this.checked ? {} : null;
+        rcQ('rc-preview-status').textContent = '';
+        rcShowTrim(rcChapterSource.segments[Number(preview.dataset.segment) - 1]);
+      };
       rcQ('rc-mark-start').onclick = function () { rcMarkTrim(true); };
       rcQ('rc-mark-end').onclick = function () { rcMarkTrim(false); };
       rcQ('rc-trim-export').onclick = function () { rcExportChapters(Number(preview.dataset.segment) - 1, false); };
