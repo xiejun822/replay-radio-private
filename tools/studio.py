@@ -42,6 +42,13 @@ async def identify_sample(sample):
         return await asyncio.wait_for(client.recognize(sample), timeout=20)
 
 
+def _track_key(answer):
+    track = answer.get("track") or {}
+    title = str(track.get("title") or "").strip().lower()
+    artist = str(track.get("subtitle") or "").strip().lower()
+    return (title, artist) if title else None
+
+
 def recognize_media(handler, ffmpeg, lyrics):
     if handler.headers.get("Origin") != "http://127.0.0.1:%d" % handler.server.server_port:
         return handler._send_json(403, {"error": "请从本地歌切制作台发起识别"})
@@ -54,26 +61,50 @@ def recognize_media(handler, ffmpeg, lyrics):
     with tempfile.TemporaryDirectory(prefix="replayradio-identify-") as temp:
         source = Path(temp) / "source"
         receive_media(handler, source, ffmpeg)
-        result = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "file",
-            "-format_whitelist", MEDIA_FORMATS, "-ss", str(start), "-i", str(source),
-            "-map", "0:a:0", "-t", "12", "-ar", "16000", "-ac", "1", "-f", "flac", "pipe:1"],
-            capture_output=True, timeout=40, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if result.returncode or not result.stdout:
-        raise ValueError("无法读取该位置的音轨，请检查素材或移动播放位置")
-    try:
-        answer = asyncio.run(identify_sample(result.stdout))
-    except ImportError:
-        return handler._send_json(503, {"error": "缺少 ShazamIO。源码版请安装 shazamio==0.9.0"})
-    except asyncio.TimeoutError:
-        return handler._send_json(504, {"error": "识曲服务超时，请稍后重试"})
-    except Exception as exc:
-        return handler._send_json(502, {"error": "识曲服务请求失败：" + str(exc)[:140]})
-    track = answer.get("track") or {}
-    if not track.get("title"):
-        return handler._send_json(200, {"matched": False})
+        votes = {}
+        tracks = {}
+        errors = []
+        offsets = [start, start + 12]
+        if start >= 12:
+            offsets.append(start - 12)
+        else:
+            offsets.append(start + 24)
+        for offset in offsets:
+            result = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+                "-format_whitelist", MEDIA_FORMATS, "-ss", str(offset), "-i", str(source),
+                "-map", "0:a:0", "-t", "12", "-ar", "16000", "-ac", "1", "-f", "flac", "pipe:1"],
+                capture_output=True, timeout=40, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode or not result.stdout:
+                errors.append("无法读取 %.0f 秒附近的音轨" % offset)
+                continue
+            try:
+                answer = asyncio.run(identify_sample(result.stdout))
+            except ImportError:
+                return handler._send_json(503, {"error": "缺少 ShazamIO。源码版请安装 shazamio==0.9.0"})
+            except asyncio.TimeoutError:
+                errors.append("%.0f 秒处识曲超时" % offset)
+                continue
+            except Exception as exc:
+                errors.append(str(exc)[:100])
+                continue
+            key = _track_key(answer)
+            if key:
+                votes[key] = votes.get(key, 0) + 1
+                tracks[key] = answer["track"]
+                if votes[key] == 2:
+                    break
+        if not votes:
+            if len(errors) == len(offsets):
+                return handler._send_json(502, {"error": errors[0]})
+            return handler._send_json(200, {"matched": False})
+        key = max(votes, key=votes.get)
+        if sum(count == votes[key] for count in votes.values()) > 1:
+            names = "、".join(track["title"] for track in tracks.values())
+            return handler._send_json(200, {"matched": False, "detail": "附近片段匹配到不同歌曲：" + names + "。请移到副歌再试。"})
+        track = tracks[key]
     title, artist = track["title"], track.get("subtitle", "")
     found = lyrics(title, artist)[1] if lyrics else {}
-    return handler._send_json(200, {"matched": True, "title": title, "artist": artist, "lyrics": found})
+    return handler._send_json(200, {"matched": True, "title": title, "artist": artist, "matches": votes[key], "lyrics": found})
 
 
 def trim_media(handler, ffmpeg):

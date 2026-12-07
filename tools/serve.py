@@ -1193,7 +1193,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.43"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.44"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "xiejun822/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2915,7 +2915,7 @@ RC_POLL = 45.0                 # 未开播时的复查间隔（秒）
 RC_TICK = 4.0                  # 调度线程扫描间隔
 RC_MAX_ROOMS = 20
 RC_LOG_MAX = 400
-RC_DEFAULT_TEMPLATE = "{{ name }}/录制-{{ roomid }}-{{ time }}"
+RC_DEFAULT_TEMPLATE = "{{ name }}/{{ date }} {{ name }}"
 RC_DEFAULT_SEG_MB = 1024        # 按大小分段：默认 1 GB
 RC_DEFAULT_SEG_MIN = 60         # 按时间分段：默认 60 分钟
 RC_QN_VALID = (10000, 400, 250, 150, 80)
@@ -3228,7 +3228,7 @@ def _rc_render_name(tpl, values):
 
     def sub(m):
         k = m.group(1).lower()
-        return values.get(k, "")
+        return _rc_safe_part(values.get(k, ""))
 
     raw = RC_NAME_TOKENS.sub(sub, tpl)
     raw = raw.replace("\\", "/")
@@ -3258,9 +3258,10 @@ def _rc_out_base(doc, r, title="", area="", when=None, seq=0):
         r.get("room"), r.get("name"), r.get("uid"), title, area, when, seq))
     outdir = _clip_check_dir(r.get("dir") or st["dir"]) or st["dir"]
     base = os.path.join(outdir, rel)
+    original = base
     n = 2
     while os.path.exists(base + ".flv"):
-        base = "%s_%d" % (base, n)
+        base = "%s_%d" % (original, n)
         n += 1
     return base
 

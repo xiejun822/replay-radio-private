@@ -5,7 +5,7 @@
   box.innerHTML = `
     <div class="visual-controls-heading"><strong>识别歌曲</strong></div>
     <button class="button primary" type="button" id="identify-song" disabled>一键识别</button>
-    <p class="field-note" role="status" id="identify-status">导入素材后，从播放位置取样 12 秒，联网匹配音乐指纹。</p>
+    <p class="field-note" role="status" id="identify-status">导入素材后，在播放位置附近最多取三段，每段 12 秒，联网匹配音乐指纹。</p>
     <div class="fields" id="identify-result" hidden>
       <strong id="identify-title"></strong>
       <button class="button ghost" type="button" id="identify-use">填入歌名</button>
@@ -54,7 +54,7 @@
       if (pending !== controller) return;
       if (!response.ok) throw new Error(data.error || '识别失败');
       if (!data.matched) {
-        status.textContent = '未匹配到歌曲。可移到副歌或伴奏更清楚的位置再试。';
+        status.textContent = data.detail || '未匹配到歌曲。可移到副歌或伴奏更清楚的位置再试。';
         return;
       }
       match = data;
@@ -80,6 +80,7 @@
       } else {
         status.textContent = lyrics.error ? '已识别歌曲，歌词服务暂不可用。' : '已识别歌曲，歌词库暂无对应歌词。';
       }
+      status.textContent = (data.matches === 1 ? '仅一段匹配，请试听确认。' : '两段匹配到同一首歌。') + status.textContent;
     } catch (error) {
       if (pending === controller) status.textContent = error.message;
     } finally {
