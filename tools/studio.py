@@ -107,6 +107,26 @@ def recognize_media(handler, ffmpeg, lyrics):
     return handler._send_json(200, {"matched": True, "title": title, "artist": artist, "matches": votes[key], "lyrics": found})
 
 
+def waveform(handler, ffmpeg):
+    if handler.headers.get("Origin") != "http://127.0.0.1:%d" % handler.server.server_port:
+        return handler._send_json(403, {"error":"请从本地制作台读取波形"})
+    start = float(handler.headers.get("X-Sample-Start", "0"))
+    if not math.isfinite(start) or start < 0:
+        raise ValueError("波形起点须为非负秒数")
+    with tempfile.TemporaryDirectory(prefix="replayradio-wave-") as temp:
+        source = Path(temp) / "source"
+        receive_media(handler, source, ffmpeg)
+        result = subprocess.run([ffmpeg, "-v","error","-nostdin","-protocol_whitelist","file",
+            "-format_whitelist",MEDIA_FORMATS,"-ss",str(start),"-i",str(source),"-map","0:a:0","-t","10",
+            "-ar","8000","-ac","1","-f","u8","pipe:1"],capture_output=True,timeout=40,
+            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if result.returncode or not result.stdout:
+        raise ValueError("此处没有可读取的音频")
+    pcm = result.stdout
+    peaks = [max(abs(v-128) for v in pcm[i:i+160]) for i in range(0,len(pcm),160)]
+    return handler._send_json(200, {"peaks":peaks,"duration":len(pcm)/8000})
+
+
 def trim_media(handler, ffmpeg):
     headers = handler.headers
     if headers.get("Origin") != "http://127.0.0.1:%d" % handler.server.server_port:
@@ -266,8 +286,10 @@ def open_editor(main_port, ffmpeg, alive, bye, clip=None, lyrics=None):
                     self.wfile.write(data)
 
                 def do_POST(self):
-                    if self.path in ("/rr/trim", "/rr/recognize"):
+                    if self.path in ("/rr/trim", "/rr/recognize", "/rr/waveform"):
                         try:
+                            if self.path == "/rr/waveform":
+                                return waveform(self, studio.find_ffmpeg())
                             if self.path == "/rr/recognize":
                                 return recognize_media(self, studio.find_ffmpeg(), lyrics)
                             return trim_media(self, studio.find_ffmpeg())

@@ -5,6 +5,8 @@
   panel.setAttribute('aria-label', '素材裁剪');
   panel.innerHTML = `
     <div class="visual-controls-heading"><strong>素材裁剪</strong><span id="trim-length"></span></div>
+    <button type="button" id="trim-wave-load" class="button ghost">放大播放点附近的波形</button>
+    <canvas id="trim-wave" width="500" height="80" style="width:100%;height:80px;touch-action:none" hidden></canvas>
     <div class="fields two">
       <label>起点（分:秒）<input id="trim-start" value="00:00"></label>
       <label>终点（分:秒）<input id="trim-end" placeholder="03:00"></label>
@@ -26,6 +28,35 @@
   const status = byId('trim-status');
   let activeInput, player, source, request;
 
+  const wave = byId('trim-wave');
+  let waveStart, waveDuration, waveRequest;
+  byId('trim-wave-load').onclick = async () => {
+    if (!source || !Number.isFinite(player.duration)) return;
+    waveRequest?.abort();
+    const controller = waveRequest = new AbortController();
+    const start = Math.max(0, Math.min(player.currentTime-5, player.duration-10));
+    wave.hidden = true;
+    try {
+      const response = await fetch('/rr/waveform',{method:'POST',headers:{'X-Sample-Start':String(start)},body:source,signal:controller.signal});
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error);
+      if (controller !== waveRequest) return;
+      waveStart=start; waveDuration=data.duration;
+      const paint=wave.getContext('2d');
+      paint.fillStyle='#182029'; paint.fillRect(0,0,500,80);
+      paint.fillStyle='#acd9cc';
+      data.peaks.forEach((v,i)=>paint.fillRect(500*i/data.peaks.length,40-v*.3,Math.ceil(500/data.peaks.length),Math.max(1,v*.6)));
+      wave.hidden=false;
+      status.textContent=clock(start)+' – '+clock(start+data.duration)+'，拖动定位，松开试听后可设置起止点。';
+    } catch(error) { if (!controller.signal.aborted) status.textContent=error.message; }
+  };
+  function seekWave(event) {
+    const rect=wave.getBoundingClientRect();
+    player.currentTime=waveStart+waveDuration*Math.max(0,Math.min(1,(event.clientX-rect.left)/rect.width));
+  }
+  wave.onpointerdown=event=>{ wave.setPointerCapture(event.pointerId); player.pause(); seekWave(event); };
+  wave.onpointermove=event=>{ if(wave.hasPointerCapture(event.pointerId)) seekWave(event); };
+  wave.onpointerup=event=>{ seekWave(event); player.play().catch(error=>{status.textContent=error.message;}); };
   function clock(seconds) {
     const ms = Math.round(seconds * 1000);
     const minutes = String(Math.floor(ms / 60000)).padStart(2, '0');
@@ -61,6 +92,7 @@
       if (!input.files[0]) return;
       request?.abort();
       request = null;
+      waveRequest?.abort(); waveRequest=null; wave.hidden=true;
       activeInput = input;
       source = input.files[0];
       player = media;
