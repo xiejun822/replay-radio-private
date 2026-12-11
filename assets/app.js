@@ -7434,9 +7434,19 @@
         + '</span></label></div>';
     }).join('');
     rcQ('rc-range-on').checked = false;
-    rcQ('rc-custom-range').hidden = !source.path;
+    rcQ('rc-custom-range').hidden = false;
+    rcQ('rc-range-part-label').hidden = !!source.path;
+    rcQ('rc-range-part').innerHTML = (source.parts || []).map(function (part, i) {
+      return '<option value="' + i + '">P' + esc(part.page || i + 1) + ' · ' + fmtClock(part.duration) + '</option>';
+    }).join('');
+    rcQ('rc-range-part').onchange = function () {
+      var part = source.parts[Number(this.value)];
+      rcQ('rc-range-start').value = 0;
+      rcQ('rc-range-end').value = Math.min(part.duration, 3600);
+    };
+    if (!source.segments.length) rcQ('rc-range-on').checked = true;
     rcQ('rc-range-start').value = 0;
-    rcQ('rc-range-end').value = Math.min(source.duration, 3600);
+    rcQ('rc-range-end').value = Math.min(source.path ? source.duration : source.parts[0]?.duration || source.duration, 3600);
     rcQ('rc-chapter-dir').value = store.get('xl_clip_dir', '');
     rcQ('rc-chapter-options').hidden = false;
   }
@@ -7446,7 +7456,7 @@
     var program = state.all.find(function (p) { return p.bvid === bvid; });
     if (!program) return;
     rcEndPreview();
-    var source = {bvid: bvid, title: program.title, duration: program.duration, segments: []};
+    var source = {bvid: bvid, title: program.title, duration: program.duration, parts: program.parts, segments: []};
     program.parts.forEach(function (part) {
       (segmentsOf(part.cid) || []).forEach(function (seg) {
         var start = Math.max(0, Number(seg.start)), end = Math.min(part.duration, Number(seg.end));
@@ -7458,7 +7468,7 @@
     rcQ('rc-chapters').hidden = false;
     rcRenderChapters(source);
     rcQ('rc-chapter-note').textContent = source.segments.length ? '共 ' + source.segments.length + ' 段'
-      : '这场回放还没有分段，可在 B 站回放列表上方点「更新数据」。';
+      : '这场回放暂未读到分段。可选择分 P，填写该分 P 内的起止秒数，直接导出或送去歌切。';
     rcQ('rc-chapters').scrollIntoView({block: 'nearest'});
   }
 
@@ -7518,13 +7528,14 @@
       return {n: i + 1, start: seg.from ?? seg.start, end: seg.to ?? seg.end,
         bvid: source.bvid, cid: seg.cid, title: source.title};
     });
-    if (source.path && index == null && rcQ('rc-range-on').checked) {
+    if (index == null && rcQ('rc-range-on').checked) {
       var a = rcQ('rc-range-start').valueAsNumber, b = rcQ('rc-range-end').valueAsNumber;
-      if (!(a >= 0 && b > a && b <= source.duration)) {
+      var part = source.path ? null : source.parts[Number(rcQ('rc-range-part').value)];
+      if (!(a >= 0 && b > a && b <= (part ? part.duration : source.duration))) {
         report('请填写录像时长内的起止秒数，终点须晚于起点。');
         return;
       }
-      items.push({n: source.segments.length + 1, start: a, end: b});
+      items.push({n: source.segments.length + 1, start: a, end: b, bvid: source.bvid, cid: part && part.cid, title: source.title});
     }
     if (index != null && source.cross) {
       var first = source.cross.first, last = source.cross.last;
