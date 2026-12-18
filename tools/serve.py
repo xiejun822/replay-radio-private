@@ -1121,7 +1121,7 @@ STATIONLESS_OK = (
     "/api/revenue", "/api/recorder/state", "/api/recorder/files", "/api/recorder/add",
     "/api/recorder/remove", "/api/recorder/start", "/api/recorder/stop",
     "/api/recorder/settings", "/api/recorder/pick", "/api/recorder/open",
-    "/api/recorder/name_test", "/api/recorder/reveal",
+    "/api/recorder/name_test", "/api/recorder/reveal", "/api/recorder/mp4",
     "/api/recorder/segments", "/api/recorder/media", "/api/recorder/preview", "/api/recorder/export", "/api/clip/start", "/api/clip/status",
 )
 
@@ -1193,7 +1193,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.50"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.51"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "xiejun822/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2902,7 +2902,7 @@ def api_songcut_apply(obj):
 #
 # 采集用 ffmpeg 直录 FLV、-c copy 不转码（CPU≈0）：
 #   · FLV 是流式的，断流 / 强杀都不毁整个文件（mp4 的 moov 在尾部，中断就废）；
-#   · 代价是浏览器 <video> 播不了 —— 所以这里只列文件 + 打开所在目录，不做内嵌播放。
+#   · 录完后按需生成播放缓存，也可以另存同名 MP4，保留 FLV 和弹幕。
 #
 # 调度是**一个线程扫所有房间**，不是每房间一个线程：房间数是个位数，串行查开播够用；
 # 「停止」由接口直接 terminate 进程，不等调度轮次，所以响应是即时的。
@@ -2974,6 +2974,7 @@ def _rc_settings(st):
         # 后台应用图标（系统托盘）。关掉只是不显示图标，**不影响录制**
         "tray": flag("tray", True),
         "danmaku": flag("danmaku", True),          # 保存弹幕（XML 侧车文件）
+        "autoMp4": flag("autoMp4", False),
         "mode": mode,                              # standard / raw
         "repairMissing": flag("repairMissing", True),
         "repairGlitch": flag("repairGlitch", False),
@@ -3260,7 +3261,7 @@ def _rc_out_base(doc, r, title="", area="", when=None, seq=0):
     base = os.path.join(outdir, rel)
     original = base
     n = 2
-    while os.path.exists(base + ".flv"):
+    while os.path.exists(base + ".flv") or os.path.exists(base + ".mp4"):
         base = "%s_%d" % (original, n)
         n += 1
     return base
@@ -3914,8 +3915,10 @@ def _rc_kill(room, why="", rotate=False):
     之外的通知（新的一路马上接上）。
     """
     room = str(room)
-    p = RC_PROC.pop(room, None)
+    with REC_LOCK:
+        p = RC_PROC.pop(room, None)
     rt = _rc_rt(room)
+    path = rt.get("file")
     _rc_dm_stop(room, 2.0)
     if p is not None:
         clean = False
@@ -3938,19 +3941,22 @@ def _rc_kill(room, why="", rotate=False):
             except Exception:
                 pass
         try:
-            got = os.path.getsize(rt["file"]) if rt.get("file") else 0
+            got = os.path.getsize(path) if path else 0
         except OSError:
             got = 0
         rt["bytes"] = got
         _rc_log("结束录制（%s，%s，%.1f MB）" % (
             why or "手动停止", "正常收尾" if clean else "强制结束", got / 1024.0 ** 2),
             room, rt.get("name") or "", "warn" if not clean else "info")
+        doc = _rc_doc()
+        if got and p.poll() is not None:
+            _rc_auto_mp4(doc["settings"], path)
         if not rotate:
-            _rc_webhook(_rc_doc(), "SessionEnded", {
+            _rc_webhook(doc, "SessionEnded", {
                 "RoomId": int(room) if room.isdigit() else 0,
                 "Name": rt.get("name") or "",
                 "Title": rt.get("liveTitle") or rt.get("title") or "",
-                "FilePath": rt.get("file") or "",
+                "FilePath": path or "",
                 "FileSize": got,
                 "Duration": max(0, int(time.time() - (rt.get("since") or time.time()))),
                 "Reason": why or "手动停止",
@@ -4104,7 +4110,10 @@ def _rc_tick():
                     _rc_rotate(doc, r, "自动分段")
                     continue
                 continue
-            RC_PROC.pop(room, None)
+            with REC_LOCK:
+                if RC_PROC.get(room) is not p:
+                    continue  # 手动停止已经接管了这份文件的收尾
+                del RC_PROC[room]
             live_n = max(0, live_n - 1)
             rc = p.returncode
             # 流不稳的直播间会「连上—断—再连」，每次只落几百 KB。若不退避，
@@ -4122,6 +4131,8 @@ def _rc_tick():
             back = min(90, 6 * max(1, int(rt.get("tinyN") or 0)))
             rt.update(state="waiting" if r["enabled"] else "idle", pid=0, since=0)
             rt["next"] = now + back
+            if got:
+                _rc_auto_mp4(st, rt["file"])
             _rc_log("录制进程结束（退出码 %s，%.0f KB）%s" % (
                 rc, got / 1024.0, "，%d 秒后重试" % back if r["enabled"] else ""),
                 room, r.get("name"), "warn" if rc or got < 1024 * 1024 else "info")
@@ -4303,6 +4314,8 @@ def api_rc_files(query):
     out = []
     seen_dirs = set()
     active = _rc_active_files()
+    with REC_LOCK:
+        mp4_jobs = RC_MP4_JOBS.copy()
     for rm, nm, directory in targets:
         root = _clip_check_dir(directory)
         if not root:
@@ -4316,6 +4329,7 @@ def api_rc_files(query):
             depth = len(os.path.relpath(folder, root).split(os.sep)) if folder != root else 0
             if depth >= RC_NAME_MAX_DEPTH - 1:
                 dirs.clear()
+            mp4_names = {os.path.normcase(f) for f in files if f.lower().endswith(".mp4")}
             for name in files:
                 if not name.lower().endswith(".flv"):
                     continue
@@ -4324,9 +4338,14 @@ def api_rc_files(query):
                     stat = os.stat(path)
                 except OSError:
                     continue
+                key = os.path.normcase(os.path.realpath(path))
+                mp4_name = os.path.splitext(name)[0] + ".mp4"
+                mp4 = mp4_jobs.get(key, {"state": "idle"})
+                if mp4["state"] in ("idle", "error") and os.path.normcase(mp4_name) in mp4_names:
+                    mp4 = {"state": "ready", "path": os.path.join(folder, mp4_name)}
                 out.append({"room": rm, "name": nm, "file": name, "size": stat.st_size,
                             "mtime": int(stat.st_mtime), "dir": folder, "path": path,
-                            "recording": os.path.normcase(os.path.realpath(path)) in active})
+                            "recording": key in active, "mp4": mp4})
     out.sort(key=lambda x: -x["mtime"])
     return 200, {"files": out[:300], "total": len(out),
                  "dir": doc["settings"]["dir"]}
@@ -4360,8 +4379,12 @@ def _rc_source(raw):
         raise ValueError("录像不在已配置的录制目录内")
     if os.path.normcase(path) in _rc_active_files():
         raise ValueError("录像还在写入，请等这一份录完")
+    return path, _rc_file_version(path)
+
+
+def _rc_file_version(path):
     stat = os.stat(path)
-    return path, "%s-%s" % (stat.st_size, stat.st_mtime_ns)
+    return "%s-%s" % (stat.st_size, stat.st_mtime_ns)
 
 
 def _rc_segment_cache(path):
@@ -4462,6 +4485,137 @@ def api_rc_segments(obj):
 
 
 RC_PREVIEW_SLOTS = threading.BoundedSemaphore(2)
+RC_MP4_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder-mp4")
+RC_MP4_JOBS = {}  # 文件路径 → 排队、转换中或失败。成功以同目录的 MP4 为准。
+
+
+def _rc_mp4_streams(probe, path):
+    result = subprocess.run([probe, "-v", "error", "-show_entries", "stream=codec_type,codec_name,nb_frames",
+                             "-of", "json", path], capture_output=True, timeout=45,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        raise ValueError("无法读取 %s，文件可能已损坏" % os.path.basename(path))
+    streams = {}
+    for stream in json.loads(result.stdout).get("streams", []):
+        streams.setdefault(stream["codec_type"], stream)
+    if "video" not in streams:
+        raise ValueError("%s 缺少视频轨" % os.path.basename(path))
+    return streams
+
+
+def _rc_write_mp4(path, output):
+    """本地播放和整场导出共用。H.264/AAC 直接复制，只转码不兼容的轨道。"""
+    ff = seg_ffmpeg()
+    if not ff:
+        raise ValueError("未找到 FFmpeg，无法转换录像")
+    probe = os.path.join(os.path.dirname(ff), "ffprobe.exe" if os.name == "nt" else "ffprobe")
+    if not os.path.isfile(probe):
+        probe = shutil.which("ffprobe")
+    if not probe:
+        raise ValueError("未找到 ffprobe，无法检查录像音视频轨")
+    tracks = _rc_mp4_streams(probe, path)
+    video = ["-c:v", "copy"]
+    if tracks["video"].get("codec_name") != "h264":
+        video = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+    audio = ["-c:a", "copy" if tracks.get("audio", {}).get("codec_name") == "aac" else "aac"]
+    cmd = [ff, "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
+    result = subprocess.run(cmd + video + audio + [output], timeout=7200,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode:
+        raise ValueError("FFmpeg 转换失败（退出码 %s），请检查录像和磁盘空间" % result.returncode)
+    saved = _rc_mp4_streams(probe, output)
+    if int(saved["video"].get("nb_frames") or 0) < 1:
+        raise ValueError("生成的 MP4 没有视频帧")
+    if "audio" in tracks and "audio" not in saved:
+        raise ValueError("生成的 MP4 缺少原录像的音轨")
+
+
+def _rc_mp4_failed(path, message):
+    job = {"state": "error", "error": message}
+    with REC_LOCK:
+        RC_MP4_JOBS[os.path.normcase(path)] = job
+        if len(RC_MP4_JOBS) > RC_LOG_MAX:
+            oldest = next(k for k, item in RC_MP4_JOBS.items() if item["state"] == "error")
+            del RC_MP4_JOBS[oldest]
+    _rc_log("转 MP4 失败 · %s · %s" % (os.path.basename(path), message), lv="err")
+    return job
+
+
+def _rc_convert_mp4(path, version, output, reserve):
+    key = os.path.normcase(path)
+    with REC_LOCK:
+        RC_MP4_JOBS[key] = {"state": "running"}
+    try:
+        if _rc_file_version(path) != version:
+            raise ValueError("排队期间录像已变更，请重新转换")
+        folder = os.path.dirname(output)
+        free = shutil.disk_usage(folder).free
+        if free - os.path.getsize(path) < reserve:
+            if reserve:
+                raise ValueError("转换后预计不足 2 GB，为录制保留空间，请清理后重试")
+            raise ValueError("剩余磁盘空间小于录像大小，请清理空间后重试")
+        # 同盘暂存，转换中途失败不会留下同名的残缺 MP4。
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".recorder-") as tmp:
+            staged = os.path.join(tmp, "recording.mp4")
+            _rc_write_mp4(path, staged)
+            if _rc_file_version(path) != version:
+                raise ValueError("转换期间录像已变更，请等录完后重试")
+            if os.name == "nt":
+                os.rename(staged, output)  # Windows 上重名会失败，不覆盖其它程序刚写入的文件
+            else:
+                os.link(staged, output)
+    except Exception as exc:
+        message = "转换超时，请检查录像文件" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)[:200]
+        _rc_mp4_failed(path, message)
+        return
+    with REC_LOCK:
+        RC_MP4_JOBS.pop(key, None)
+    _rc_log("已保存 MP4 · %s" % output, lv="ok")
+
+
+def _rc_queue_mp4(path, version, reserve=0):
+    output = os.path.splitext(path)[0] + ".mp4"
+    if os.path.isfile(output):
+        return {"state": "ready", "path": output}
+    key = os.path.normcase(path)
+    with REC_LOCK:
+        job = RC_MP4_JOBS.get(key)
+        if job and job["state"] != "error":
+            return job
+        job = {"state": "queued"}
+        RC_MP4_JOBS[key] = job
+    try:
+        RC_MP4_POOL.submit(_rc_convert_mp4, path, version, output, reserve)
+    except RuntimeError as exc:
+        return _rc_mp4_failed(path, "无法启动转换任务：%s" % exc)
+    return job
+
+
+def api_rc_mp4(obj):
+    if not isinstance(obj.get("path"), str):
+        return 400, {"error": "请提供 FLV 录像路径"}
+    try:
+        path, version = _rc_source(obj["path"])
+        if not os.path.isfile(path) or not os.path.getsize(path):
+            raise ValueError("请选择非空的 FLV 录像文件")
+        job = _rc_queue_mp4(path, version)
+        if job["state"] == "error":
+            return 503, {"error": job["error"]}
+        return (200 if job["state"] == "ready" else 202), {"mp4": job}
+    except (ValueError, OSError) as exc:
+        return 400, {"error": str(exc)}
+
+
+def _rc_auto_mp4(settings, path):
+    # 路径来自刚退出的录制进程。换段时房间仍标为 recording，下一段会使用新文件名。
+    if not settings["autoMp4"]:
+        return
+    try:
+        path = os.path.realpath(path)
+        _rc_queue_mp4(path, _rc_file_version(path), reserve=RC_MIN_FREE)
+    except OSError as exc:
+        _rc_log("自动转 MP4 失败 · %s" % exc, lv="err")
 
 
 @lru_cache(maxsize=1)
@@ -4469,20 +4623,8 @@ def _rc_playable_mp4(path, version):
     # 缓存最近一份录像。目录由缓存和进行中的 HTTP 请求共同持有，换片后自动释放。
     folder = tempfile.TemporaryDirectory(prefix="ReplayRadio-play-")
     output = os.path.join(folder.name, "recording.mp4")
-    ff = seg_ffmpeg()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        probe = os.path.join(os.path.dirname(ff), "ffprobe.exe" if os.name == "nt" else "ffprobe")
-        streams = subprocess.check_output([probe, "-v", "error", "-show_entries", "stream=codec_type,codec_name",
-                                           "-of", "json", path], timeout=45, creationflags=flags)
-        codecs = {s["codec_type"]: s["codec_name"] for s in json.loads(streams)["streams"]}
-        if "video" not in codecs:
-            raise ValueError("录像缺少视频轨")
-        video = ["-c:v", "copy"] if codecs["video"] == "h264" else ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
-        audio = ["-c:a", "copy" if codecs.get("audio") == "aac" else "aac"]
-        subprocess.run([ff, "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0?"]
-                       + video + audio + [output], check=True, timeout=7200, creationflags=flags,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _rc_write_mp4(path, output)
         return folder, output
     except BaseException:
         folder.cleanup()
@@ -4731,7 +4873,7 @@ def api_rc_settings(obj):
             if u and not re.match(r"^https?://", u, re.I):
                 return 400, {"error": "Webhook 地址必须以 http:// 或 https:// 开头"}
             st[k] = u
-    for k in ("auto", "tray", "danmaku", "repairMissing", "repairGlitch",
+    for k in ("auto", "tray", "danmaku", "autoMp4", "repairMissing", "repairGlitch",
               "segmentTitle", "cover", "filenameDefault", "notify"):
         if k in obj:
             st[k] = _rc_bool(obj.get(k))
@@ -12005,6 +12147,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_rc_segments(obj))
         if parsed.path == "/api/recorder/export":
             return self._json(*api_rc_export(obj))
+        if parsed.path == "/api/recorder/mp4":
+            return self._json(*api_rc_mp4(obj))
         if parsed.path == "/api/recorder/name_test":
             return self._json(*api_rc_name_test(obj))
         if parsed.path == "/api/recorder/reveal":
@@ -13214,6 +13358,7 @@ def main():
             rc_finalize_all("应用退出")
         except Exception as e:
             print("[recorder] 收尾异常：%s" % e)
+        RC_MP4_POOL.shutdown(wait=True)  # 确保最后一段写完，再释放打包版自带的 FFmpeg
         song_studio.stop()
         tray_stop()
     return 0

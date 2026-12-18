@@ -7005,7 +7005,23 @@
   }
 
   var rcFilesRequest = 0;
-  async function rcLoadLibraryFiles() {
+  var rcFilesTimer = 0;
+
+  function rcMp4Pending(file) {
+    return file.mp4 && (file.mp4.state === 'queued' || file.mp4.state === 'running');
+  }
+
+  function rcWatchFiles(list) {
+    clearTimeout(rcFilesTimer);
+    var converting = list.some(rcMp4Pending);
+    if (!converting && !list.some(function (file) { return file.recording; })) return;
+    rcFilesTimer = setTimeout(function () {
+      if (state.view === 'live' && rcLocalRoute()) rcLoadLibraryFiles(true);
+    }, converting ? 2000 : 5000);
+  }
+
+  async function rcLoadLibraryFiles(poll) {
+    clearTimeout(rcFilesTimer);
     var request = ++rcFilesRequest;
     try {
       var response = await fetch('/api/recorder/files', {cache: 'no-store'});
@@ -7013,7 +7029,8 @@
       if (request !== rcFilesRequest || state.view !== 'live' || !rcLocalRoute()) return;
       if (!response.ok || !Array.isArray(files.files)) throw new Error(files.error || '读取失败');
       rcState.files = files;
-      rcPaintFiles(rcState.data, files);
+      rcPaintFiles();
+      if (poll === true) return;  // 后台更新不改变播放位置或触发自动播放
       var playable = files.files.filter(function (f) { return !f.recording && f.size > 0; });
       if (rcRecording && playable.some(function (f) { return f.path === rcRecording.path; })) return;
       if (rcMode === 'preview') return;
@@ -7024,6 +7041,11 @@
       }
     } catch (error) {
       if (request !== rcFilesRequest || !rcLocalRoute() || state.view !== 'live') return;
+      if (poll === true) {
+        el.rcFilesStat.textContent = '更新失败，正在重试：' + error.message;
+        rcWatchFiles(rcState.files.files);
+        return;
+      }
       el.rcFilesStat.textContent = '';
       el.rcFiles.textContent = '无法读取录像目录：' + error.message;
     }
@@ -7214,9 +7236,42 @@
     }
   }
 
-  function rcPaintFiles(d, f) {
+  function rcMp4Button(file) {
+    var mp4 = file.mp4 || {};
+    if (mp4.state === 'ready' && mp4.path) {
+      return '<button class="rc-mini" type="button" title="' + esc(mp4.path)
+        + '" data-reveal="' + esc(mp4.path) + '">定位 MP4</button>';
+    }
+    var label = {queued: '排队中', running: '转换中…', error: '重试转 MP4'}[mp4.state] || '转 MP4';
+    var disabled = file.recording || !file.size || rcMp4Pending(file);
+    return '<button class="rc-mini" type="button" title="整份录像转为同目录的 MP4，保留原 FLV"'
+      + ' data-mp4="' + esc(file.path) + '"' + (disabled ? ' disabled' : '') + '>' + label + '</button>';
+  }
+
+  async function rcConvertMp4(button) {
+    var path = button.dataset.mp4;
+    button.disabled = true;
+    button.textContent = '提交中…';
+    var mp4;
+    try {
+      var result = await postJSON('/api/recorder/mp4', {path: path});
+      if (!result.mp4) throw new Error(result.error || '未收到转换状态');
+      mp4 = result.mp4;
+    } catch (error) {
+      mp4 = {state: 'error', error: error.message};
+    }
+    if (state.view !== 'live' || !rcLocalRoute()) return;
+    var file = rcState.files.files.find(function (f) { return f.path === path; });
+    if (!file) return;
+    ++rcFilesRequest;  // 忽略提交前发出的列表请求，避免用旧状态覆盖新任务
+    file.mp4 = mp4;
+    rcPaintFiles();
+  }
+
+  function rcPaintFiles() {
     if (!el.rcFiles) return;
-    var list = (f && f.files) || [];
+    var list = rcState.files.files;
+    rcWatchFiles(list);
     if (el.rcFilesStat) {
       var total = 0;
       list.forEach(function (x) { total += (+x.size || 0); });
@@ -7235,8 +7290,10 @@
         + '<span class="op"><button class="rc-mini" type="button" data-recording="' + esc(x.path)
         + '"' + (x.recording || !x.size ? ' disabled' : '') + '>播放</button><button class="rc-mini" type="button" data-segment="' + esc(x.path)
         + '"' + (x.recording ? ' disabled>录制中' : '>分段') + '</button>'
-        + '<button class="rc-mini" type="button" data-reveal="'
-        + esc(x.path || '') + '">定位</button></span></div>';
+        + rcMp4Button(x)
+        + '<button class="rc-mini" type="button" data-reveal="' + esc(x.path) + '">定位 FLV</button></span>'
+        + (x.mp4 && x.mp4.error ? '<p class="rc-err">转 MP4 失败：' + esc(x.mp4.error) + '</p>' : '')
+        + '</div>';
     }).join('');
   }
 
@@ -7718,9 +7775,8 @@
         rcFilesLoading = true;
         return fetch('/api/recorder/files').then(function (r) { return r.json(); })
           .then(function (f) {
-            if (!f || !Array.isArray(f.files)) return;
+            if (state.view !== 'recorder' || !f || !Array.isArray(f.files)) return;
             rcState.files = f;
-            rcPaintFiles(rcState.data, f);
             if (el.rcNavFiles) el.rcNavFiles.textContent = String(f.total);
           }).finally(function () { rcFilesLoading = false; });
       })
@@ -8046,7 +8102,7 @@
       rooms.forEach(function (r) { if (r.enabled) rcPost('/api/recorder/stop', { room: r.room }); });
     });
     if (el.rcFiles) {
-      rcQ('library-refresh').addEventListener('click', rcLoadLibraryFiles);
+      rcQ('library-refresh').addEventListener('click', function () { rcLoadLibraryFiles(); });
       rcQ('rc-chapter-export').addEventListener('click', function () { rcExportChapters(); });
       rcQ('rc-chapter-studio').addEventListener('click', function () { rcExportChapters(null, true); });
       rcQ('rc-cross-on').onchange = function () {
@@ -8102,6 +8158,8 @@
         }
         var segment = e.target.closest('[data-segment]');
         if (segment) { rcOpenChapters(segment.dataset.segment); return; }
+        var mp4 = e.target.closest('[data-mp4]');
+        if (mp4) { rcConvertMp4(mp4); return; }
         var b = e.target.closest ? e.target.closest('[data-reveal]') : null;
         if (!b) return;
         rcPost('/api/recorder/reveal', { path: b.getAttribute('data-reveal') });

@@ -6396,8 +6396,8 @@ body.view-revenue .status-dock { display: none; }
 .rc-files { display: flex; flex-direction: column; max-height: 280px; overflow-y: auto; }
 .rc-file {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 116px;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) 78px 84px auto;
+  gap: 6px 10px;
   align-items: center;
   padding: 5px 2px;
   border-bottom: 1px solid var(--line);
@@ -6405,6 +6405,8 @@ body.view-revenue .status-dock { display: none; }
 }
 .rc-file:last-child { border-bottom: 0; }
 .rc-file .nm { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-file .op { flex-wrap: wrap; }
+.rc-file .rc-err { grid-column: 1 / -1; }
 .rc-file .sz,
 .rc-file .tm {
   text-align: right;
@@ -6694,7 +6696,6 @@ body.view-revenue .status-dock { display: none; }
 }
 .rc-meta-row .rc-size { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-.rc-file { grid-template-columns: minmax(0, 1fr) 78px 116px auto; }
 .rc-file .op, .rc-range { display: flex; align-items: center; gap: 6px; }
 .rc-chapters { padding: 12px; border-bottom: 1px solid var(--line-2); }
 .rc-chapters strong, #rc-chapter-note { overflow-wrap: anywhere; }
@@ -6744,10 +6745,15 @@ body.view-revenue .status-dock { display: none; }
   .rc-auto { margin-top: 10px; }
 }
 
-@media (max-width: 640px) {
-  /* 窄屏只留文件名与大小；时间放不下时先砍 —— 文件名里本来就带开录时间 */
-  .rc-file { grid-template-columns: minmax(0, 1fr) auto auto; }
+@container (max-width: 640px) {
+  .rc-file { grid-template-columns: minmax(0, 1fr) auto auto; padding-block: 8px; }
+  .rc-file .op { grid-column: 1 / -1; }
+}
+@container (max-width: 400px) {
+  .rc-file { grid-template-columns: minmax(0, 1fr) auto; }
   .rc-file .tm { display: none; }
+}
+@media (max-width: 640px) {
   .rc-bar .rc-actions { margin-left: 0; }
 }
 
