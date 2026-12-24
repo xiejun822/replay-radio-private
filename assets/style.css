@@ -280,7 +280,7 @@ body { min-height: 100vh; }
 .tb-tabs .tab { flex: 0 0 auto; }
 /* 放得下时居中（与原来 grid 里居中的观感一致），放不下就退回左对齐 + 滚动：
    居中的滚动容器会把两端内容藏到不可滚动的死区。 */
-.tb-tabs.fit { justify-content: center; }
+.tb-tabs.fit { justify-content: safe center; }
 
 /* 激活标签的红色胶囊做成**会滑动**的独立元素。
    原先是每个标签各自切背景色，看起来是「旧的灭、新的亮」两个动作；
@@ -2507,6 +2507,12 @@ body.theater .chapters-panel { display: none; }
      ③ <1100 收掉限流文案与登录名（保留圆点 / 头像，仍可点）；
      ④ <900 把「B 站空间 / 语言」折进「更多」菜单；
      ⑤ <700 只留当前主播名（隐藏品牌前缀），灯条收紧。 */
+
+/* 15 个页签在单行布局时先收窄间距，保留两端入口。 */
+@media (min-width: 1401px) and (max-width: 1800px) {
+  .tb-tabs { gap: 2px; }
+  .tab { padding-inline: clamp(8px, 1.5vw - 13px, 13px); }
+}
 
 /* 1600 以下先收右侧文案（「主播B站空间」留图标） */
 @media (max-width: 1600px) {
@@ -5677,10 +5683,12 @@ body.mv-playing .mv-disc { animation-play-state: running; }
    同时它不再占布局空间，`.wrap` 就能变成单列全宽。 */
 /* DD 板块整块全宽：三个子页（弹幕/查询、直播数据、墓碑）都在这里，
    播放器同样缩成 1px 留在后台继续放，切页不打断。 */
+body.view-danmaku .wrap,
 body.view-revenue .wrap,
 body.view-dd .wrap {
   grid-template-columns: minmax(0, 1fr);
 }
+body.view-danmaku .col-right,
 body.view-revenue .col-right,
 body.view-dd .col-right {
   position: absolute;
@@ -5736,8 +5744,8 @@ body.view-studio .status-dock { display: none; }
 }
 .dd-panel[hidden] { display: none; }
 body.view-dd .views { grid-column: 1 / -1; }
-body.view-revenue .views { grid-column: 1 / -1; min-width: 0; }
-body.view-revenue .status-dock { display: none; }
+body.view-danmaku .views, body.view-revenue .views { grid-column: 1 / -1; min-width: 0; }
+body.view-danmaku .status-dock, body.view-revenue .status-dock { display: none; }
 #view-revenue .rev-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 18px 0; }
 #view-revenue label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
 #rev-result h2 { margin: 0 auto 0 0; }
@@ -6357,7 +6365,7 @@ body.view-revenue .status-dock { display: none; }
 /* 输入行整体一行高：不写死高度时按钮会被 input 的默认行高撑到 44px，圆角一放大像颗药丸 */
 .rc-add-row { display: flex; align-items: center; gap: 6px; }
 .rc-add-row .rc-input { height: 30px; }
-.rc-add-row .btn { height: 30px; padding: 0 12px; font-size: 12px; }
+.rc-add-row .btn { height: 30px; padding: 0 12px; font-size: 12px; white-space: nowrap; }
 
 .rc-input {
   flex: 1 1 auto;
@@ -6583,6 +6591,12 @@ body.view-revenue .status-dock { display: none; }
 .rc-opt > input[type="checkbox"]:checked + .rc-sw::after { transform: translateX(16px); }
 .rc-opt > input[type="checkbox"]:focus-visible + .rc-sw { outline: 2px solid var(--text); outline-offset: 2px; }
 .rc-opt-tight { padding-top: 2px; }
+.rc-archive.rc-opt { border-top: 1px solid var(--line); align-items: center; padding: 9px 0 4px; }
+.rc-archive .rc-opt-t { font-size: 12.5px; overflow-wrap: anywhere; }
+.rc-archive .rc-warning { color: var(--red); }
+.rc-archive input:disabled + .rc-sw { opacity: .5; }
+.rc-add .rc-only { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; cursor: pointer; }
+.rc-only input { margin: 0; accent-color: var(--red); }
 
 .rc-radio {
   display: flex;
@@ -7060,6 +7074,7 @@ body.view-revenue .status-dock { display: none; }
 .bd-line time { color: var(--muted-2); font-size: 10.5px; margin-right: 4px; }
 .bd-line.admin .bd-tx { color: var(--text); }
 .bd-nm { margin-right: 2px; }
+.bd-line a.bd-nm:hover { text-decoration: underline; }
 .bd-tx { color: var(--text-2); }
 .bd-em { max-height: 26px; vertical-align: -8px; }
 .bd-bd {
@@ -7301,3 +7316,78 @@ body.view-revenue .status-dock { display: none; }
 body.view-board .wrap { grid-template-columns: minmax(0, 1fr); gap: 0; }
 body.view-board .col-right { display: none; }
 body.view-board .views { max-width: none; }
+
+/* 查成分 · 本机弹幕库 */
+#view-danmaku { max-width: 1160px; margin: 0 auto; font-variant-numeric: tabular-nums; }
+#view-danmaku [hidden] { display: none; }
+#view-danmaku p { font-size: 13px; line-height: 1.65; color: var(--muted); margin: 6px 0 0; }
+#dm-title { margin: 0; }
+.dm-top, .dm-actions, .dm-source, .dm-summary, .dm-head, #dm-rooms button span {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.dm-top, .dm-head, #dm-rooms button span { justify-content: space-between; }
+.dm-source { margin: 13px 0 18px; font-size: 12px; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
+#dm-status { background: var(--panel-2); color: var(--text-2); border-radius: 8px; padding: 4px 9px; }
+#dm-error { color: var(--red); }
+.dm-form {
+  display: grid; align-items: end; gap: 12px; padding: 18px;
+  grid-template-columns: minmax(170px, 2fr) repeat(2, minmax(144px, 1fr)) auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+}
+.dm-form label { display: grid; min-width: 0; gap: 7px; color: var(--text-2); font-size: 12px; }
+#view-danmaku .rc-input { padding: 8px 10px; font-size: 13px; }
+.dm-form input, .dm-form button { height: 38px; }
+#view-danmaku #dm-notice { margin: 10px 0 20px; font-size: 12.5px; }
+.dm-summary { gap: 16px 6%; padding: 0 5px 18px; }
+.dm-summary div { display: grid; gap: 3px; flex: 0 1 auto; overflow-wrap: anywhere; }
+.dm-summary div:first-child { margin-right: auto; max-width: 38%; }
+.dm-summary b { font-weight: 600; font-size: 17px; }
+#view-danmaku small { color: var(--muted); font-size: 12px; }
+.dm-grid { display: grid; gap: 16px; grid-template-columns: minmax(242px, 28%) minmax(0, 1fr); align-items: start; }
+.dm-grid > * { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; min-width: 0; }
+.dm-head { min-height: 64px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.dm-head h2 { font-size: 15px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+#dm-keyword { max-width: 210px; }
+#dm-rooms { padding: 7px; max-height: 62vh; overflow: auto; }
+#dm-rooms button, .dm-line button {
+  font: inherit; font-size: 13px; text-align: left; cursor: pointer; overflow-wrap: anywhere;
+  border: 1px solid transparent; background: transparent; padding: 0; color: var(--text-2);
+}
+#dm-rooms button { width: 100%; display: block; padding: 12px; border-radius: 9px; }
+#dm-rooms button:hover { background: rgba(var(--ink), .04); }
+#dm-rooms button[aria-pressed=true] { background: var(--red-soft); border-color: var(--red-soft); color: var(--text); }
+#dm-rooms b { font-weight: 500; }
+#dm-rooms em { font-style: normal; color: var(--text); }
+#dm-rooms small { display: block; margin-top: 5px; }
+#dm-rooms i { display: block; height: 4px; border-radius: 8px; background: var(--line); margin-top: 8px; }
+#dm-rooms i i { background: var(--red); }
+#dm-list { color: var(--muted); font-size: 13px; padding: 14px 16px; }
+.dm-line {
+  display: grid; grid-template-columns: 133px minmax(90px, 21%) 1fr; align-items: center;
+  gap: 13px; font-size: 13.5px; line-height: 1.7; padding: 13px 0; overflow-wrap: anywhere;
+}
+.dm-line:first-child { padding-top: 0; }
+.dm-line:last-child { padding-bottom: 0; }
+.dm-line + .dm-line { border-top: 1px solid var(--line); }
+.dm-line time { font-size: 12px; }
+.dm-line button::before { content: ""; display: inline-block; width: 6px; height: 6px; background: var(--red); border-radius: 50%; margin: 0 7px 2px 0; }
+.dm-line button:hover { text-decoration: underline; }
+.dm-line span { color: var(--text); white-space: pre-wrap; }
+#dm-more { display: block; margin: 0 auto 15px; }
+@media (max-width: 945px) {
+  .dm-line { grid-template-columns: 133px auto; gap: 4px 12px; }
+  .dm-line span { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .dm-grid { grid-template-columns: 1fr; }
+  .dm-form { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px; gap: 10px; }
+  .dm-form label:first-child, #dm-search { grid-column: 1 / -1; }
+  #dm-rooms { display: flex; overflow: auto; }
+  #dm-rooms button { flex: 0 0 auto; width: auto; max-width: 250px; padding: 9px; }
+  #dm-rooms button i { display: none; }
+  .dm-head { min-height: 44px; }
+  .dm-summary { display: grid; grid-template-columns: 1fr 1fr; }
+  .dm-summary div:first-child { max-width: none; }
+  .dm-summary b { font-size: 14px; }
+  #view-danmaku .dm-actions .btn { padding: 7px 11px; }
+}

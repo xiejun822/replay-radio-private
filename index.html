@@ -164,6 +164,7 @@ window.__BOOT_T0 = Date.now();
   <button type="button" class="btn small ghost" data-add-outside>添加斗鱼、虎牙或抖音直播间</button>
   <a class="btn small ghost" href="#/revenue" id="ob-open-revenue">查询营收</a>
   <a class="btn small ghost" href="#/recorder" id="ob-open-recorder">录播姬</a>
+  <a class="btn small ghost" href="#/danmaku" id="ob-open-danmaku">查成分</a>
   <a class="btn small ghost" href="#/studio" id="ob-open-studio">歌切制作台</a>
   <button type="button" class="btn small ghost" id="ob-open-wall" hidden>进入已保存的画面墙</button>
   <div class="ob-grid" id="ob-grid"></div>
@@ -244,6 +245,7 @@ window.__BOOT_T0 = Date.now();
     <a class="tab" data-view="studio" href="#/studio">歌切</a>
     <a class="tab" data-view="multi" href="#/multi">监控室</a>
     <a class="tab" data-view="board" href="#/board">弹幕板</a>
+    <a class="tab" data-view="danmaku" href="#/danmaku">查成分</a>
     <a class="tab" data-view="recorder" href="#/recorder">录播姬</a>
     <a class="tab" data-view="dynamic" href="#/dynamic">动态</a>
     <a class="tab" data-view="weibo" href="#/weibo">微博</a>
@@ -615,6 +617,7 @@ window.__BOOT_T0 = Date.now();
           <span class="bd-chip"><em>礼物</em><b id="bd-gift-n">—</b></span>
         </div>
         <span class="bd-state" id="board-state">选一个直播间开始</span>
+        <a class="btn small ghost" href="#/danmaku" title="点击弹幕昵称可直接查询该 UID">查成分</a>
         <a class="btn small ghost" id="bd-open" target="_blank" rel="noopener" hidden>原直播间 ↗</a>
       </div>
 
@@ -701,6 +704,54 @@ window.__BOOT_T0 = Date.now();
           </header>
           <div class="bd-list" id="bd-vw-list"></div>
         </section>
+      </div>
+    </section>
+
+    <section class="view" id="view-danmaku" aria-labelledby="dm-title">
+      <div class="dm-top">
+        <div>
+          <h1 class="title sm" id="dm-title">查成分</h1>
+          <p>按观众 UID 查询本机收录的公开弹幕。未收录的房间和时段无法查到。</p>
+        </div>
+        <div class="dm-actions">
+          <a class="btn small ghost" href="#/recorder?tab=rooms">管理记录房间</a>
+          <button class="btn small ghost" type="button" id="dm-import" title="扫描录播姬的默认目录和各房间目录">导入旧 XML</button>
+          <button class="btn small ghost" type="button" id="dm-pick">选择目录…</button>
+        </div>
+      </div>
+      <div class="dm-source">
+        <span id="dm-status">正在读取记录状态…</span>
+        <span id="dm-job" role="status"></span>
+        <span id="dm-error" role="alert"></span>
+      </div>
+      <form id="dm-form" class="dm-form">
+        <label>观众 UID<input class="rc-input" id="dm-uid" inputmode="numeric" maxlength="20" placeholder="输入发言人的 UID" autocomplete="off" required></label>
+        <label>开始日期<input class="rc-input" id="dm-start" type="date" min="1970-01-01" max="9998-12-31"></label>
+        <label>结束日期<input class="rc-input" id="dm-end" type="date" min="1970-01-01" max="9998-12-31"></label>
+        <button class="btn primary" id="dm-search">查询</button>
+      </form>
+      <p id="dm-notice" role="status">日期留空可查全部。新记录请在录播姬房间卡片上打开「记录弹幕」，无需录视频。</p>
+      <div id="dm-results" hidden>
+        <div class="dm-summary">
+          <div><b id="dm-nick"></b><small id="dm-number"></small></div>
+          <div><small>发言房间</small><b id="dm-count"></b></div>
+          <div><small>全部弹幕</small><b id="dm-total"></b></div>
+          <div><small>最近发言</small><b id="dm-last"></b></div>
+        </div>
+        <div class="dm-grid">
+          <aside>
+            <div class="dm-head"><h2>直播间分布</h2><small>按发言量排序</small></div>
+            <div id="dm-rooms" aria-label="筛选直播间"></div>
+          </aside>
+          <section>
+            <div class="dm-head">
+              <h2 id="dm-room-title">全部直播间</h2>
+              <input type="search" class="rc-input" id="dm-keyword" placeholder="筛选发言内容" aria-label="关键词仅筛选发言明细" maxlength="100">
+            </div>
+            <div id="dm-list"></div>
+            <button type="button" class="btn ghost" id="dm-more" hidden>加载更多</button>
+          </section>
+        </div>
       </div>
     </section>
 
@@ -1127,8 +1178,8 @@ window.__BOOT_T0 = Date.now();
       <div class="rc-head">
         <div class="rc-head-txt">
           <h1 class="title sm">录播姬</h1>
-          <p class="sub">给任意 B 站直播间开录制：<b>自动录制</b>开着时，启动就持续检测，
-            开播直接录、下播自动停。录像保存为 FLV，可在设置中开启录完自动转 MP4。</p>
+          <p class="sub">录像默认保存为 FLV，可在设置中开启录完自动转 MP4。
+            登录 B 站后可单独开启「记录弹幕」，开播后自动存入本机供「查成分」查询。</p>
         </div>
         <div class="rc-head-side">
           <span class="rc-pill" id="rc-head-pill"><i></i><span id="rc-head-pill-txt">空闲</span></span>
@@ -1175,8 +1226,9 @@ window.__BOOT_T0 = Date.now();
           <div class="rc-bar">
             <span class="rc-meta" id="rc-meta"></span>
             <span class="rc-actions">
-              <button class="btn small ghost" id="rc-all-start" type="button">全部开始</button>
-              <button class="btn small ghost" id="rc-all-stop" type="button">全部停止</button>
+              <a class="btn small ghost" href="#/danmaku">查成分</a>
+              <button class="btn small ghost" id="rc-all-start" type="button">全部开始录像</button>
+              <button class="btn small ghost" id="rc-all-stop" type="button">全部停止录像</button>
               <button class="btn small ghost" id="rc-open-dir" type="button">打开输出目录</button>
               <button class="btn small ghost" id="rc-refresh" type="button">刷新</button>
             </span>
@@ -1190,6 +1242,7 @@ window.__BOOT_T0 = Date.now();
                   <input class="rc-input" id="rc-new" type="text" spellcheck="false" autocomplete="off" placeholder="房间号、直播间链接或 UID">
                   <button class="btn small primary" id="rc-new-ok" type="submit">添加房间</button>
                 </div>
+                <label class="rc-only"><input type="checkbox" id="rc-archive-only">仅记录弹幕，不录视频</label>
                 <span class="rc-ids" id="rc-add-status" role="status"></span>
               </form>
             </div>
@@ -1232,8 +1285,8 @@ window.__BOOT_T0 = Date.now();
             <div class="live-card">
               <div class="live-card-h">弹幕录制</div>
               <label class="rc-opt">
-                <span class="rc-opt-t">保存弹幕
-                  <em>与录像同名的 .xml 侧车文件，播放器可直接读；未登录时跳过</em></span>
+                <span class="rc-opt-t">随录像保存弹幕 XML
+                  <em>在录像旁保存同名 XML，未登录时跳过。要让「查成分」自动收录，请在对应房间打开「记录弹幕」。</em></span>
                 <input type="checkbox" data-rc-set="danmaku">
                 <i class="rc-sw" aria-hidden="true"></i>
               </label>

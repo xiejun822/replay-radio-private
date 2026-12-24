@@ -25,6 +25,8 @@
 import argparse
 import base64
 import concurrent.futures
+import datetime
+import danmaku_store
 import gzip
 import hashlib
 import http.client
@@ -39,6 +41,7 @@ import re
 import select
 import shutil
 import socket
+import sqlite3
 import ssl
 import struct
 import studio as song_studio
@@ -336,6 +339,10 @@ else:
     APPDIR = os.path.join(ROOT, "tools")
 
 SESS_FILE = os.path.join(APPDIR, "sessdata.txt")
+
+# 源码模式的 APPDIR 在静态网站目录内。历史弹幕始终存放在用户目录，不随网页发布。
+DM_STORE = danmaku_store.DanmakuStore(os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ReplayRadio", "danmaku.sqlite3"))
 
 if FROZEN:
     # --noconsole 打包时没有控制台，PyInstaller 会把 sys.stdout/stderr 换成「丢弃式」
@@ -1120,6 +1127,7 @@ STATIONLESS_OK = (
     # 录播姬：录的是任意直播间，与「有没有注册主播」无关
     "/api/revenue", "/api/recorder/state", "/api/recorder/files", "/api/recorder/add",
     "/api/recorder/remove", "/api/recorder/start", "/api/recorder/stop",
+    "/api/recorder/archive", "/api/danmaku/search", "/api/danmaku/status", "/api/danmaku/import",
     "/api/recorder/settings", "/api/recorder/pick", "/api/recorder/open",
     "/api/recorder/name_test", "/api/recorder/reveal", "/api/recorder/mp4",
     "/api/recorder/segments", "/api/recorder/media", "/api/recorder/preview", "/api/recorder/export", "/api/clip/start", "/api/clip/status",
@@ -1193,7 +1201,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.52"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.53"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "xiejun822/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2923,7 +2931,8 @@ RC_QN_VALID = (10000, 400, 250, 150, 80)
 REC_LOCK = threading.Lock()
 RC_RT = {}       # room -> 运行态（内存，不落盘）
 RC_PROC = {}     # room -> Popen
-RC_DM = {}       # room -> {"stop": Event, "thread": Thread, "xml": path}
+RC_DM = {}       # 每个录播房间一条弹幕连接，XML 与历史库可独立开关
+RC_XML_OPEN = set()
 RC_LOG = []      # [{t, room, name, msg, lv}]
 RC_LOOP = {"thread": None}
 RC_EXITING = [0.0]      # >0 = 页面已关闭、正在等录制收尾（此时不再开新录制）
@@ -3003,10 +3012,15 @@ def _rc_doc():
         room = str(r.get("room") or "").strip()
         if not room.isdigit():
             continue
+        real_room = str(r.get("realRoom") or room)
         rooms.append({"room": room, "uid": str(r.get("uid") or ""),
+                      "realRoom": real_room if real_room.isdigit() else room,
                       "name": str(r.get("name") or room),
                       "face": str(r.get("face") or ""),
                       "enabled": bool(r.get("enabled")),
+                      "archive": r.get("archive") is True,
+                      "archiveOnly": not r.get("enabled") and (
+                          r.get("archiveOnly") is True or r.get("archive") is True),
                       "dir": str(r.get("dir") or "")})
     return {"version": 1, "settings": _rc_settings(st), "rooms": rooms}
 
@@ -3034,8 +3048,10 @@ def _rc_rt(room):
 
 
 def _rc_busy():
-    """是否还有录制在写盘。退出判定只看这一个 —— 托盘、页面、自动录制开关都不算。"""
+    """关闭网页时让本场录像和已在收录的弹幕继续到下播。"""
     with REC_LOCK:
+        if any(dm["archive"] and dm.get("authenticated") for dm in RC_DM.values()):
+            return True
         procs = list(RC_PROC.values())
     for p in procs:
         try:
@@ -3090,7 +3106,7 @@ def _rc_room_info(room):
         raise RuntimeError("B 站返回的 live_status 无效：%s" % status)
     area = x.get("area_name") or ""
     parent = x.get("parent_area_name") or ""
-    return {"uid": str(x.get("uid") or ""), "title": x.get("title") or "",
+    return {"room": str(x["room_id"]), "uid": str(x.get("uid") or ""), "title": x.get("title") or "",
             "living": status == "1",
             "area": (parent + " · " + area) if (parent and area) else (area or parent),
             "cover": x.get("keyframe") or x.get("user_cover") or ""}
@@ -3177,7 +3193,7 @@ def _rc_parse(text):
     try:
         info = _rc_room_info(num)
         name, face = _rc_master(info["uid"])
-        return num, info["uid"], name or num, face
+        return info["room"], info["uid"], name or num, face
     except Exception as e:
         err = e
     room = _rc_uid_room(num)
@@ -3677,9 +3693,9 @@ def tray_sync(show):
 
 
 # ---- 弹幕保存 -------------------------------------------------------------
-# 与录制并行的一条 WS：把 DANMU_MSG 写成 B 站播放器认得的 XML 侧车文件。
-# 它**完全独立**于录制进程 —— 弹幕连不上只少一份 XML，录制照旧。
-DM_LOCK = threading.Lock()
+# 独立于视频进程，XML 和「查成分」共用本房间的弹幕连接。
+# 弹幕板和监控室只供实时显示，不参与写库。
+_DM_INVALID_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _rc_danmu_info(room):
@@ -3695,94 +3711,143 @@ def _rc_danmu_info(room):
     return {"token": data.get("token") or "", "hosts": hosts}
 
 
-def _rc_dm_write(entry, line):
-    fh = entry.get("fh")
-    if not fh:
+def _rc_active_xmls():
+    with REC_LOCK:
+        return set(RC_XML_OPEN)
+
+
+def _rc_dm_switch_xml(entry):
+    """只有收消息的线程接触文件句柄。分段时切换文件，不重连弹幕。"""
+    target = entry["xml"]
+    if entry.get("current") == target:
         return
+    fh = entry.pop("fh", None)
+    if fh:
+        try:
+            with fh:
+                fh.write("</i>\n")
+        except OSError as exc:
+            _rc_log("弹幕 XML 收尾失败：%s" % exc, entry["room"], entry["name"], "warn")
+        finally:
+            with REC_LOCK:
+                RC_XML_OPEN.discard(entry["current"][0])
+    entry["current"] = target
+    if not target:
+        return
+    path = target[0]
+    with REC_LOCK:
+        RC_XML_OPEN.add(path)
+    fh = None
     try:
-        with DM_LOCK:
-            fh.write(line)
-            fh.flush()
-    except Exception:
-        pass
+        fh = open(path, "w", encoding="utf-8", newline="\n")
+        fh.write('<?xml version="1.0" encoding="UTF-8"?><i>'
+                 "<chatserver>chat.bilibili.com</chatserver><chatid>%s</chatid>"
+                 "<mission>0</mission><maxlimit>100000</maxlimit><state>0</state>"
+                 "<real_name>0</real_name><source>k-v</source>\n" % entry["realRoom"])
+        fh.flush()
+        entry["fh"] = fh
+    except OSError as exc:
+        if fh:
+            fh.close()
+        with REC_LOCK:
+            RC_XML_OPEN.discard(path)
+        _rc_log("弹幕 XML 创建失败：%s" % exc, entry["room"], entry["name"], "warn")
 
 
-def _rc_dm_line(info, start_ts):
-    """DANMU_MSG → 一行 <d p="...">。解析不出来返回空串。"""
-    try:
-        meta = info[0] or []
-        text = str(info[1] or "")
-        who = info[2] or []
-        style = info[3] or []
-        ts = float(meta[4] or 0) / 1000.0
-        rel = max(0.0, ts - start_ts) if ts else 0.0
-        mode = int(meta[1] if len(meta) > 1 else 1) or 1
-        size = int(style[0] if style else 25) or 25
-        color = int(style[1] if len(style) > 1 else 16777215) or 16777215
-        uid = int(who[0] or 0) if who else 0
-        p = "%.2f,%d,%d,%d,%d,0,%d,0" % (rel, mode, size, color,
-                                         int(ts * 1000) if ts else 0, uid)
-        return '<d p="%s">%s</d>\n' % (p, html.escape(text, quote=False))
-    except Exception:
+def _rc_dm_line(info, start_ts, entry=None):
+    """归档一条原始消息，按需输出播放器 XML。牌子、外观字段都不影响归档。"""
+    if not isinstance(info, list) or len(info) < 3 or not isinstance(info[1], str):
         return ""
+    meta = info[0] if isinstance(info[0], list) else []
+    text = _DM_INVALID_CHARS.sub("\ufffd", info[1][:8192])
+    who = info[2] if isinstance(info[2], list) else []
+    uid = str(who[0]) if who else ""
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", uid):
+        uid = "0"    # 匿名弹幕仍可写入 XML，但不能归到任何人名下
+    nick = who[1] if len(who) > 1 and isinstance(who[1], str) else ""
+    nick = _DM_INVALID_CHARS.sub("\ufffd", nick[:256])
+    ts = meta[4] if len(meta) > 4 else 0
+    ts_ms = int(ts) if re.fullmatch(r"[1-9][0-9]{12}", str(ts)) else int(time.time() * 1000)
+    archived = False
+    if entry is not None:
+        if entry["archive"] and uid != "0" and text:
+            archived = DM_STORE.enqueue(entry["realRoom"], uid, ts_ms, nick, text)
+            if archived:
+                entry["n"] += 1
+        if not entry.get("fh"):
+            return ""
+
+    # info[3] 是粉丝牌。字号和颜色位于 info[0][2:4]，黑色 0 也是合法颜色。
+    def number(i, default):
+        if i < len(meta) and isinstance(meta[i], int) and meta[i] >= 0:
+            return meta[i]
+        return default
+
+    rel = max(0.0, ts_ms / 1000 - start_ts)
+    p = "%.2f,%d,%d,%d,%d,0,%s,0" % (rel, number(1, 1) or 1, number(2, 25) or 25,
+                                     number(3, 16777215), ts_ms, uid)
+    flag = ' archived="1"' if archived else ""
+    return '<d p="%s"%s>%s</d>\n' % (p, flag, html.escape(text, quote=False))
 
 
-def _rc_dm_parse(data, entry, start_ts):
+def _rc_dm_parse(data, entry):
     off = 0
-    n = 0
-    while off + 16 <= len(data):
+    while off + 16 <= len(data) and not entry["stop"].is_set():
         ln = struct.unpack(">I", data[off:off + 4])[0]
         if ln < 16 or off + ln > len(data):
             break
         ver = struct.unpack(">H", data[off + 6:off + 8])[0]
         op = struct.unpack(">I", data[off + 8:off + 12])[0]
         body = data[off + 16:off + ln]
-        if op == 5 and ver in (2, 3):
-            if ver == 2:
-                try:
-                    n += _rc_dm_parse(zlib.decompress(body), entry, start_ts)
-                except Exception:
-                    pass
-        elif op == 5 and ver == 0:
-            try:
-                j = json.loads(body.decode("utf-8", "replace"))
-                if str(j.get("cmd") or "").startswith("DANMU_MSG") and j.get("info"):
-                    line = _rc_dm_line(j["info"], start_ts)
-                    if line:
-                        _rc_dm_write(entry, line)
-                        entry["n"] = int(entry.get("n") or 0) + 1
-            except Exception:
-                pass
-        elif op == 5:
-            n += _rc_dm_parse(body, entry, start_ts)
         off += ln
-    return n
+        if op == 8:
+            if json.loads(body).get("code") != 0:
+                raise RuntimeError("弹幕网关认证失败，请检查 B 站登录状态")
+            entry.update(state="recording", authenticated=True, err="")
+        if op != 5:
+            continue
+        if ver == 2:
+            _rc_dm_parse(zlib.decompress(body), entry)
+            continue
+        if ver == 1 and not body.startswith(b"{"):
+            _rc_dm_parse(body, entry)
+            continue
+        if ver not in (0, 1):
+            continue
+        try:
+            j = json.loads(body.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(j, dict) or not str(j.get("cmd")).startswith("DANMU_MSG"):
+            continue
+        entry.update(state="recording", authenticated=True, err="")
+        start = entry["current"][1] if entry.get("current") else 0
+        line = _rc_dm_line(j.get("info"), start, entry)
+        if line:
+            try:
+                entry["fh"].write(line)
+                entry["fh"].flush()
+            except OSError as exc:
+                _rc_log("弹幕 XML 写入失败：%s" % exc, entry["room"], entry["name"], "warn")
+                entry["xml"] = None
+                _rc_dm_switch_xml(entry)
 
 
-def _rc_dm_worker(room, path, start_ts, stop, entry):
+def _rc_dm_worker(entry):
+    room = entry["realRoom"]
+    stop = entry["stop"]
     try:
-        if self_uid() <= 0:
-            _rc_log("未登录 B 站，跳过弹幕保存", room, entry.get("name"), "warn")
-            return
-    except Exception:
-        return
-    try:
-        fh = open(path, "w", encoding="utf-8", newline="\n")
-    except OSError as e:
-        entry["err"] = str(e)[:100]
-        return
-    entry["fh"] = fh
-    try:
-        with DM_LOCK:
-            fh.write('<?xml version="1.0" encoding="UTF-8"?><i>'
-                     "<chatserver>chat.bilibili.com</chatserver><chatid>%s</chatid>"
-                     "<mission>0</mission><maxlimit>100000</maxlimit><state>0</state>"
-                     "<real_name>0</real_name><source>k-v</source>\n" % room)
-            fh.flush()
         while not stop.is_set():
             sock = None
+            retry = 3
             try:
+                uid = self_uid()
+                if uid <= 0:
+                    retry = 15
+                    raise RuntimeError("弹幕保存需要登录 B 站，登录后将自动重试")
                 info = _rc_danmu_info(room)
+                if stop.is_set():
+                    break
                 if not info["hosts"]:
                     raise RuntimeError("没取到弹幕网关")
                 host = info["hosts"][0]["host"]
@@ -3793,13 +3858,16 @@ def _rc_dm_worker(room, path, start_ts, stop, entry):
                     ck = "SESSDATA=%s; %s" % (sess, ck)
                 sock = _ws_handshake(host, port, "/sub", {
                     "Origin": "https://live.bilibili.com", "User-Agent": UA, "Cookie": ck})
+                entry["sock"] = sock
+                if stop.is_set():
+                    break
                 _ws_send(sock, _bili_pack(json.dumps({
-                    "uid": self_uid(), "roomid": int(room), "protover": 2,
+                    "uid": uid, "roomid": int(room), "protover": 2,
                     "buvid": bili_buvid3(), "platform": "web", "clientver": "1.14.3",
                     "type": 2, "key": info["token"]}).encode(), 7))
-                entry["err"] = ""
                 last_hb = time.time()
                 while not stop.is_set():
+                    _rc_dm_switch_xml(entry)
                     if time.time() - last_hb > 25:
                         _ws_send(sock, _bili_pack(b"", 2))
                         last_hb = time.time()
@@ -3810,7 +3878,8 @@ def _rc_dm_worker(room, path, start_ts, stop, entry):
                     if opcode is None:
                         raise RuntimeError("网关关闭了连接")
                     if opcode == 2:
-                        _rc_dm_parse(data, entry, start_ts)
+                        _rc_dm_switch_xml(entry)
+                        _rc_dm_parse(data, entry)
                     elif opcode == 9:
                         _ws_send(sock, data, opcode=10)
                     elif opcode == 8:
@@ -3818,62 +3887,69 @@ def _rc_dm_worker(room, path, start_ts, stop, entry):
             except Exception as e:
                 if stop.is_set():
                     break
-                msg = "%s: %s" % (type(e).__name__, str(e)[:80])
-                if entry.get("err") != msg:
-                    entry["err"] = msg
-                    _rc_log("弹幕保存中断（%s），3 秒后重连" % msg, room, entry.get("name"), "warn")
-                time.sleep(3)
+                msg = str(e)[:120] or type(e).__name__
+                if entry["err"] != msg:
+                    entry.update(state="error", err=msg)
+                    _rc_log("弹幕保存中断（%s），%d 秒后重连" % (msg, retry),
+                            room, entry["name"], "warn")
             finally:
+                entry["sock"] = None
                 if sock:
-                    try:
-                        sock.close()
-                    except Exception:
-                        pass
+                    sock.close()
+            stop.wait(retry)
     finally:
-        try:
-            with DM_LOCK:
-                fh.write("</i>\n")
-                fh.close()
-        except Exception:
-            pass
-        entry["fh"] = None
+        entry["xml"] = None
+        _rc_dm_switch_xml(entry)
 
 
-def _rc_dm_start(room, path, start_ts, name=""):
-    """开一条弹幕保存线程。
-
-    ⚠️ 登录检查放在线程里做：self_uid() 是网络请求，放在 _rc_launch（调度线程）里
-       会卡住整个房间扫描；放在这里最多影响这一路的 XML。
-    """
-    stop = threading.Event()
-    entry = {"stop": stop, "xml": path, "n": 0, "err": "", "name": name}
-    t = threading.Thread(target=_rc_dm_worker,
-                         args=(str(room), path, start_ts, stop, entry),
-                         name="dm-%s" % room, daemon=True)
+def _rc_dm_start(room, name, real_room, xml=None):
+    """xml 为空时开启历史库，非空时挂接当前录像文件。"""
     with REC_LOCK:
-        old = RC_DM.get(str(room))
-        RC_DM[str(room)] = entry
-    if old:
-        try:
-            old["stop"].set()
-        except Exception:
-            pass
-    t.start()
-    entry["thread"] = t
+        entry = RC_DM.get(room)
+        if not xml and any(v["archive"] and v["realRoom"] == real_room and k != room
+                           for k, v in RC_DM.items()):
+            return False  # 旧配置里短号和长号可能指向同一个房间
+        if not entry:
+            entry = {"stop": threading.Event(), "room": room, "realRoom": real_room,
+                     "name": name, "state": "connecting", "err": "", "xml": None,
+                     "archive": False, "n": 0}
+            RC_DM[room] = entry
+        if xml:
+            entry["xml"] = xml
+        elif not entry["archive"]:
+            entry.update(archive=True, n=0)
+        if "thread" in entry:
+            return True
+        thread = threading.Thread(target=_rc_dm_worker, args=(entry,), name="dm-%s" % room, daemon=True)
+        entry["thread"] = thread
+    thread.start()
+    return True
 
 
-def _rc_dm_stop(room, wait=2.0):
+def _rc_dm_stop(room, wait=2.0, *, sink=None):
+    """单独停掉 XML 或历史库时，另一种记录仍使用原来的连接。"""
     with REC_LOCK:
-        entry = RC_DM.pop(str(room), None)
-    if not entry:
-        return
-    try:
+        entry = RC_DM.get(str(room))
+        if not entry:
+            return
+        if sink != "archive":
+            entry["xml"] = None
+        if sink != "xml":
+            entry["archive"] = False
+        if entry["archive"] or entry["xml"]:
+            return
+        del RC_DM[str(room)]
         entry["stop"].set()
-        t = entry.get("thread")
-        if t is not None:
-            t.join(wait)
-    except Exception:
-        pass
+    # 唤醒阻塞中的 recv，避免多房间依次等待超时才写完最后一段 XML。
+    sock = entry.get("sock")
+    if sock:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    thread = entry["thread"]
+    if thread.is_alive():
+        thread.join(wait)
 
 
 def _rc_cover_save(url, path):
@@ -3919,7 +3995,7 @@ def _rc_kill(room, why="", rotate=False):
         p = RC_PROC.pop(room, None)
     rt = _rc_rt(room)
     path = rt.get("file")
-    _rc_dm_stop(room, 2.0)
+    _rc_dm_stop(room, sink="xml")
     if p is not None:
         clean = False
         try:
@@ -4019,7 +4095,8 @@ def _rc_launch(doc, r):
     if st["cover"]:
         _rc_cover_save(info.get("cover"), base + ".cover.jpg")
     if st["danmaku"]:
-        _rc_dm_start(room, base + ".xml", now, r.get("name"))
+        _rc_dm_start(room, r.get("name"), info.get("room") or r["realRoom"],
+                     xml=(os.path.abspath(base + ".xml"), now))
     _rc_webhook(doc, "SessionStarted", {
         "RoomId": int(room) if room.isdigit() else 0,
         "Name": r.get("name") or "",
@@ -4045,6 +4122,29 @@ def _rc_rotate(doc, r, why):
         rt.update(state="error", error=str(e)[:140], since=0, pid=0)
         rt["next"] = time.time() + 20
         _rc_log("分段后重开失败：%s" % str(e)[:120], room, r.get("name"), "err")
+
+
+def _rc_archive_live(r, rt, info):
+    """开播后按实际房间号接入历史库，独立于视频的槽位、标题和空间限制。"""
+    room = r["room"]
+    real_room = info.get("room") or r["realRoom"]
+    if real_room != r["realRoom"]:
+        # 旧版录播姬允许用短号添加，保留原配置键供操作，另存真正用于推流的房号。
+        doc = _rc_doc()
+        hit = next((row for row in doc["rooms"] if row["room"] == room), None)
+        if not hit:
+            return
+        hit["realRoom"] = real_room
+        _rc_save(doc)
+        r["realRoom"] = real_room
+    if not r["archive"] or RC_EXITING[0]:
+        return
+    if rt.get("archiveStopped"):
+        return   # 查询期间被手动关闭或移除
+    if _rc_dm_start(room, r["name"], real_room):
+        rt["archiveError"] = ""
+    else:
+        rt["archiveError"] = "实际房间 %s 已在其他房间项收录，请移除重复的短号" % real_room
 
 
 def _rc_tick():
@@ -4083,6 +4183,7 @@ def _rc_tick():
                     elif not info["living"]:
                         if rt.get("offlinePending"):
                             _rc_kill(room, "主播已下播")
+                            _rc_dm_stop(room)
                             rt.update(state="waiting" if r["enabled"] else "idle", living=False,
                                       next=time.time() + RC_POLL, offlinePending=False)
                             live_n -= 1
@@ -4093,6 +4194,7 @@ def _rc_tick():
                         rt.update(offlinePending=True, liveCheckAt=time.time() + 10)
                     else:
                         rt["offlinePending"] = False
+                        _rc_archive_live(r, rt, info)
                         new_title = info.get("title") or ""
                         if st["segmentTitle"] and new_title and rt.get("liveTitle") and new_title != rt["liveTitle"]:
                             _rc_rotate(doc, r, "标题变更")
@@ -4123,7 +4225,7 @@ def _rc_tick():
                 got = os.path.getsize(rt["file"]) if rt["file"] else 0
             except OSError:
                 got = 0
-            _rc_dm_stop(room, 1.0)
+            _rc_dm_stop(room, 1.0, sink="xml")
             if got < 1024 * 1024:
                 rt["tinyN"] = int(rt.get("tinyN") or 0) + 1
             else:
@@ -4157,10 +4259,11 @@ def _rc_tick():
         if not r["enabled"]:
             if rt["state"] != "idle":
                 rt.update(state="idle", since=0, pid=0, error="")
-            continue
-        if RC_EXITING[0]:
+            if not r["archive"]:
+                continue
+        if RC_EXITING[0] and room not in RC_DM:
             # 页面已关、正在等收尾：不再开新的文件，让当前这一段写完就走
-            if rt["state"] != "waiting":
+            if r["enabled"] and rt["state"] != "waiting":
                 rt.update(state="waiting", error="页面已关闭，收尾后退出")
             continue
         if now < (rt.get("next") or 0):
@@ -4168,7 +4271,10 @@ def _rc_tick():
         try:
             info = _rc_room_info(room)
         except Exception as e:
-            rt.update(state="error", error=str(e)[:140])
+            if r["enabled"]:
+                rt.update(state="error", error=str(e)[:140])
+            if r["archive"]:
+                rt["archiveError"] = "查询开播失败：%s" % str(e)[:120]
             rt["next"] = now + RC_POLL
             _rc_log("查询开播失败：%s" % str(e)[:120], room, r.get("name"), "err")
             continue
@@ -4176,7 +4282,12 @@ def _rc_tick():
         rt["area"] = info.get("area") or rt.get("area") or ""
         rt["living"] = info["living"]
         if not info["living"]:
-            rt.update(state="waiting", error="")
+            _rc_dm_stop(room)
+            rt.update(state="waiting" if r["enabled"] else "idle", error="", archiveError="")
+            rt["next"] = now + RC_POLL
+            continue
+        _rc_archive_live(r, rt, info)
+        if not r["enabled"] or RC_EXITING[0]:
             rt["next"] = now + RC_POLL
             continue
         if skip_re is not None and skip_re.search(info["title"] or ""):
@@ -4236,8 +4347,18 @@ def _rc_room_payload(doc, r):
     """配置 + 运行态合成一条（配置落盘、状态只在内存）。"""
     with REC_LOCK:
         rt = dict(RC_RT.get(str(r["room"])) or {})
+        dm = dict(RC_DM.get(str(r["room"])) or {})
+    archive_state = "off"
+    archive_error = ""
+    if r.get("archive"):
+        archive_state = dm["state"] if dm.get("archive") else "waiting"
+        archive_error = dm.get("err") or rt.get("archiveError") or DM_STORE.status()["error"]
+        if archive_error:
+            archive_state = "error"
     out = dict(r)
     out.update(state=rt.get("state") or "idle",
+               archiveState=archive_state, archiveError=archive_error,
+               archiveCount=dm.get("n", 0) if dm.get("archive") else 0,
                since=int(rt.get("since") or 0),
                file=os.path.basename(rt.get("file") or ""),
                filePath=rt.get("file") or "",
@@ -4255,7 +4376,7 @@ def _rc_room_payload(doc, r):
 
 
 def recorder_kick():
-    """应用启动就进入「持续检测」：auto 开着时把所有房间置为监控。
+    """应用启动就进入「持续检测」：自动开录像时保留用户指定的纯弹幕房间。
 
     这是「打开软件就自动等开播、开播就录」的落点 —— 调度线程本身早就在跑，
     缺的只是「房间的 enabled 初始为真」。没有它，用户每次启动都要逐个点开始。
@@ -4263,7 +4384,7 @@ def recorder_kick():
     try:
         doc = _rc_doc()
         if doc["settings"].get("auto", True):
-            off = [r for r in doc["rooms"] if not r["enabled"]]
+            off = [r for r in doc["rooms"] if not r["enabled"] and not r["archiveOnly"]]
             if off:
                 for r in off:
                     r["enabled"] = True
@@ -4294,6 +4415,152 @@ def api_rc_state(query):
                  "busy": _rc_busy_n(), "exiting": bool(RC_EXITING[0]),
                  "tray": {"on": bool(TRAY["on"]), "failed": TRAY["failed"]},
                  "rooms": [_rc_room_payload(doc, r) for r in doc["rooms"]]}
+
+
+# ---------------------------------------------------------------- 查成分（只查本机归档）
+DM_IMPORT_LOCK = threading.Lock()
+DM_IMPORT_STOP = threading.Event()
+DM_IMPORT_THREAD = None
+DM_IMPORT_JOB = {"running": False, "files": 0, "imported": 0, "skipped": 0, "duplicates": 0,
+                 "failed": 0, "error": "", "finished": 0}
+
+
+def _dm_date(value, end=False):
+    """按本地日历查整天，结束日期取次日零点，避免相邻日期的弹幕重叠。"""
+    if not value:
+        return 0
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("日期格式须为 YYYY-MM-DD")
+    date = datetime.date.fromisoformat(value)
+    if not 1970 <= date.year <= 9998:
+        raise ValueError("日期超出可用范围")
+    if end:
+        date += datetime.timedelta(days=1)
+    return int(datetime.datetime.combine(date, datetime.time()).timestamp()) * 1000
+
+
+def api_dm_search(query):
+    uid = query.get("uid", [""])[0].strip()
+    room = query.get("room", [""])[0].strip()
+    keyword = query.get("keyword", [""])[0].strip()
+    if not re.fullmatch("[1-9][0-9]{0,19}", uid):
+        return 400, {"error": "请输入有效的观众 UID"}
+    if room and not re.fullmatch("[1-9][0-9]{0,19}", room):
+        return 400, {"error": "房间号必须为正整数"}
+    if len(keyword) > 100:
+        return 400, {"error": "弹幕关键词不能超过 100 个字符"}
+    try:
+        start = _dm_date(query.get("start", [""])[0])
+        end = _dm_date(query.get("end", [""])[0], end=True)
+    except (ValueError, OverflowError, OSError):
+        return 400, {"error": "请用 YYYY-MM-DD 格式填写有效的起止日期"}
+    if end and start >= end:
+        return 400, {"error": "结束日期不能早于开始日期"}
+    before = None
+    cursor = query.get("before", [""])[0]
+    if cursor:
+        if not re.fullmatch(r"[1-9][0-9]{0,14}\.[1-9][0-9]{0,18}", cursor):
+            return 400, {"error": "翻页位置须为毫秒时间和记录编号"}
+        before = tuple(map(int, cursor.split(".")))
+        if before[1] > 2**63 - 1:
+            return 400, {"error": "翻页记录编号超出范围"}
+
+    rooms = _rc_doc()["rooms"]
+    aliases = {r["room"]: r["realRoom"] for r in rooms if r["room"] != r["realRoom"]}
+    try:
+        result = DM_STORE.search(uid, room, start, end, keyword, before, aliases=aliases)
+    except (sqlite3.Error, OSError) as exc:
+        return 503, {"error": "读取本机弹幕库失败：" + str(exc)[:150]}
+    names = {r["realRoom"]: r["name"] for r in rooms}
+    for row in result["rooms"] + result["items"]:
+        row["name"] = names.get(row["room"], "")
+    return 200, result
+
+
+def api_dm_status():
+    rooms = [r["room"] for r in _rc_doc()["rooms"] if r["archive"]]
+    with REC_LOCK:
+        active = sum(entry["archive"] and entry["state"] == "recording"
+                     for room, entry in RC_DM.items() if room in rooms)
+    with DM_IMPORT_LOCK:
+        job = DM_IMPORT_JOB.copy()
+    return 200, {**DM_STORE.status(), "job": job, "enabled": len(rooms), "active": active}
+
+
+def _dm_import_worker(roots):
+    def failed(path, exc):
+        with DM_IMPORT_LOCK:
+            DM_IMPORT_JOB["failed"] += 1
+            DM_IMPORT_JOB["error"] = "%s：%s" % (os.path.basename(path), str(exc)[:160])
+
+    # 多个房间可以共用录播目录，文件归属由 XML 的 chatid 决定。
+    visited = set()
+    try:
+        for root in roots:
+            for folder, dirs, files in os.walk(root, onerror=lambda e: failed(e.filename or root, e)):
+                if DM_IMPORT_STOP.is_set():
+                    return
+                key = os.path.normcase(os.path.realpath(folder))
+                # Windows 目录联接可能越出所选目录，或指回父目录。
+                if key in visited or key != os.path.normcase(folder):
+                    dirs.clear()
+                    continue
+                visited.add(key)
+                for name in files:
+                    if DM_IMPORT_STOP.is_set():
+                        return
+                    if not name.lower().endswith(".xml"):
+                        continue
+                    path = os.path.join(folder, name)
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    if os.path.normcase(path) in {os.path.normcase(p) for p in _rc_active_xmls()}:
+                        continue
+                    try:
+                        result = DM_STORE.import_xml(path)
+                    except (ValueError, OSError, sqlite3.Error) as exc:
+                        failed(path, exc)
+                    else:
+                        with DM_IMPORT_LOCK:
+                            DM_IMPORT_JOB["imported"] += result["imported"]
+                            DM_IMPORT_JOB["skipped"] += result["skipped"]
+                            DM_IMPORT_JOB["duplicates"] += int(result["duplicate"])
+                    with DM_IMPORT_LOCK:
+                        DM_IMPORT_JOB["files"] += 1
+    except Exception as exc:
+        failed("导入中断", exc)
+    finally:
+        with DM_IMPORT_LOCK:
+            DM_IMPORT_JOB.update(running=False, finished=int(time.time() * 1000))
+
+
+def api_dm_import(obj):
+    global DM_IMPORT_THREAD
+    if "dir" in obj:
+        dirs = [obj["dir"]]
+    else:
+        doc = _rc_doc()
+        dirs = [doc["settings"]["dir"]] + [r["dir"] for r in doc["rooms"] if r["dir"]]
+    roots = set()
+    for raw in dirs:
+        if not isinstance(raw, str) or not os.path.isabs(raw) or "\x00" in raw:
+            return 400, {"error": "请选择有效的历史弹幕目录（绝对路径）"}
+        path = _clip_check_dir(os.path.realpath(raw))
+        if not path or path == os.path.dirname(path):
+            return 400, {"error": "请选择具体录播目录，不能扫描整个磁盘或系统目录"}
+        if os.path.isdir(path):
+            roots.add(path)
+    if not roots:
+        return 400, {"error": "录播目录不存在，请手动选择包含弹幕 XML 的文件夹"}
+    with DM_IMPORT_LOCK:
+        if DM_IMPORT_JOB["running"]:
+            return 409, {"error": "历史弹幕正在导入，请等待当前任务结束"}
+        DM_IMPORT_JOB.update(running=True, files=0, imported=0, skipped=0, duplicates=0,
+                             failed=0, error="", finished=0)
+        DM_IMPORT_THREAD = threading.Thread(target=_dm_import_worker, args=(roots,),
+                                            name="danmaku-import", daemon=True)
+    DM_IMPORT_THREAD.start()
+    return 202, api_dm_status()[1]
 
 
 def api_rc_files(query):
@@ -4737,7 +5004,10 @@ def api_rc_export(obj):
 
 
 def api_rc_add(obj):
-    """POST /api/recorder/add {input} —— 房间号 / 直播间链接 / 主播 UID。"""
+    """POST /api/recorder/add {input, archiveOnly?} —— 房间号 / 直播间链接 / 主播 UID。"""
+    archive_only = obj.get("archiveOnly", False)
+    if not isinstance(archive_only, bool):
+        return 400, {"error": "archiveOnly 必须是布尔值"}
     _rc_ensure_loop()
     try:
         room, uid, name, face = _rc_parse(obj.get("input"))
@@ -4747,11 +5017,13 @@ def api_rc_add(obj):
     doc = _rc_doc()
     if len(doc["rooms"]) >= RC_MAX_ROOMS:
         return 400, {"error": "最多 %d 个房间，先删掉不用的" % RC_MAX_ROOMS}
-    if any(r["room"] == room for r in doc["rooms"]):
+    if any(room in (r["room"], r["realRoom"]) or (uid and uid == r["uid"])
+           for r in doc["rooms"]):
         return 400, {"error": "这个直播间已经加过了（房间 %s）" % room}
     # 自动录制开着时，加进来就开始监控 —— 用户不必再点一次「开始监控」
     doc["rooms"].append({"room": room, "uid": uid, "name": name, "face": face,
-                         "enabled": bool(doc["settings"].get("auto", True)), "dir": ""})
+                         "archive": archive_only, "archiveOnly": archive_only,
+                         "enabled": not archive_only and doc["settings"]["auto"], "dir": ""})
     _rc_save(doc)
     _rc_log("添加房间 %s" % room, room, name, "ok")
     return 200, {"ok": True, "room": room, "name": name, "uid": uid}
@@ -4763,13 +5035,42 @@ def api_rc_remove(obj):
     hit = next((r for r in doc["rooms"] if r["room"] == room), None)
     if not hit:
         return 404, {"error": "没有这个房间"}
+    _rc_rt(room)["archiveStopped"] = True
     _rc_kill(room, "房间已删除")
+    _rc_dm_stop(room)
     doc["rooms"] = [r for r in doc["rooms"] if r["room"] != room]
     _rc_save(doc)
     with REC_LOCK:
         RC_RT.pop(room, None)
     _rc_log("删除房间 %s" % room, room, hit.get("name"), "warn")
     return 200, {"ok": True}
+
+
+def api_rc_archive(obj):
+    """按房间开关弹幕历史，独立于录像开始、停止与全局 XML 选项。"""
+    room = obj.get("room")
+    if not isinstance(room, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", room):
+        return 400, {"error": "room 必须是有效房间号"}
+    enabled = obj.get("enabled")
+    if not isinstance(enabled, bool):
+        return 400, {"error": "enabled 必须是布尔值"}
+    doc = _rc_doc()
+    hit = next((r for r in doc["rooms"] if r["room"] == room), None)
+    if not hit:
+        return 404, {"error": "没有这个房间"}
+    hit["archive"] = enabled
+    if enabled and not hit["enabled"]:
+        hit["archiveOnly"] = True
+    _rc_save(doc)
+    rt = _rc_rt(room)
+    rt.update(archiveStopped=not enabled, archiveError="")
+    if enabled:
+        rt.update(next=0, liveCheckAt=0)
+        _rc_ensure_loop()
+    else:
+        _rc_dm_stop(room, sink="archive")
+    _rc_log("已开启弹幕收录" if enabled else "已停止弹幕收录", room, hit["name"])
+    return 200, {"ok": True, "archive": enabled}
 
 
 def api_rc_start(obj):
@@ -4782,6 +5083,7 @@ def api_rc_start(obj):
         return 404, {"error": "没有这个房间"}
     if not hit["enabled"]:
         hit["enabled"] = True
+        hit["archiveOnly"] = False
         _rc_save(doc)
     rt = _rc_rt(room)
     rt["next"] = 0                     # 立刻查一次，不用等下一轮
@@ -4800,6 +5102,8 @@ def api_rc_stop(obj):
         return 404, {"error": "没有这个房间"}
     if hit["enabled"]:
         hit["enabled"] = False
+        if hit["archive"]:
+            hit["archiveOnly"] = True
         _rc_save(doc)
     killed = _rc_kill(room, "手动停止")
     rt = _rc_rt(room)
@@ -4882,7 +5186,8 @@ def api_rc_settings(obj):
     #    「保存任意一个设置」重新打开（看着像停止按钮失效）。
     if "auto" in obj and st["auto"]:
         for r in doc["rooms"]:
-            r["enabled"] = True
+            if not r["archiveOnly"]:
+                r["enabled"] = True
     _rc_save(doc)
     if "tray" in obj:
         try:
@@ -4910,7 +5215,8 @@ def api_rc_pick(obj):
     doc = _rc_doc()
     cur = _clip_check_dir(doc["settings"]["dir"]) or _rc_default_dir()
     try:
-        p = _pick_dir_win32(cur, "选择录制输出目录")
+        title = "选择含有历史弹幕 XML 的目录" if obj.get("purpose") == "danmaku" else "选择录制输出目录"
+        p = _pick_dir_win32(cur, title)
     except OSError as exc:
         return 500, {"error": str(exc)}
     if p is None:
@@ -9515,13 +9821,13 @@ def _chat_parse(sid, packet):
                         mt = (e or {}).get("msg_type") or 0
                     if e and mt in (1, 2):                 # 1 进入 / 2 关注
                         _chat_add_enter(sid, e)
-                if cmd == "DANMU_MSG" and j.get("info"):
+                if cmd.startswith("DANMU_MSG") and j.get("info"):
                     info = j["info"]
                     who = info[2] or []
                     # ⚠️ 变量名不能叫 payload：它会**遮蔽函数参数**（整包字节），
                     #    之后 while 的 `len(payload)` 变成 dict 的键数 —— 同一批里
                     #    后面的礼物 / SC / 上舰会被整段丢掉（v1.9.33 实测踩到）。
-                    ev = {"type": "danmaku", "uid": who[0] or 0,
+                    ev = {"type": "danmaku", "uid": str(who[0] or 0),
                           "uname": who[1] or "", "text": info[1] or "",
                           "t": int(time.time()),
                           "admin": bool(len(who) > 2 and who[2]),
@@ -11003,6 +11309,9 @@ def _exit_now():
           所以当前这一段结束就是退出点。
     /api/quit 与托盘的「停止录制并退出」走 rc_quit_async：先正常收尾再关服务。
     """
+    if DM_IMPORT_JOB.get("running"):
+        _schedule_exit(15.0)
+        return
     if _seg_busy():
         now = time.time()
         if not SEG_EXIT_DEADLINE[0]:
@@ -11016,10 +11325,11 @@ def _exit_now():
         print("等分段超时，先退出（下次启动会接着补）")
     if _rc_busy():
         n = _rc_busy_n()
+        with REC_LOCK:
+            n += sum(dm["archive"] and room not in RC_PROC for room, dm in RC_DM.items())
         if not RC_EXITING[0]:
             RC_EXITING[0] = time.time()
-            _rc_log("网页已关闭，但还有 %d 路录制在写盘 —— 后台继续录，"
-                    "文件写完自动退出" % n, lv="warn")
+            _rc_log("网页已关闭，后台继续完成 %d 路录像或弹幕收录，结束后自动退出" % n, lv="warn")
             tray_tip("噼里啪啦 · 收尾中（%d 路录制）" % n)
         _schedule_exit(15.0)
         return
@@ -11048,6 +11358,7 @@ def rc_finalize_all(why="应用退出"):
     这是「安全退出」的唯一入口：托盘退出、/api/quit、主循环结束都走它。
     单路失败只记日志，不影响其它路 —— 但会等每一路自己写完。
     """
+    RC_EXITING[0] = time.time()
     with REC_LOCK:
         rooms = list(RC_PROC.keys())
     for room in rooms:
@@ -11682,9 +11993,17 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*a, directory=ROOT, **kw)
 
     def log_message(self, fmt, *args):
-        if "/api/stream" in (self.path or ""):
-            return                      # 媒体流日志太吵
+        if (self.path or "").startswith(("/api/stream", "/api/danmaku/")):
+            return  # 媒体流日志太吵，弹幕查询不记录 UID 或搜索词
         sys.stderr.write("  %s\n" % (fmt % args))
+
+    def _local_archive_request(self):
+        host = self.headers.get("Host", "")
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            return False
+        if host not in {"%s:%d" % (h, self.server.server_port) for h in ("localhost", "127.0.0.1")}:
+            return False
+        return self.headers.get("Origin") in (None, "http://" + host)
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -11852,6 +12171,12 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_songcut_status(q))
         if parsed.path == "/api/recorder/state":
             return self._json(*api_rc_state(q))
+        if parsed.path in ("/api/danmaku/search", "/api/danmaku/status"):
+            if not self._local_archive_request():
+                return self._json(403, {"error": "仅允许本机查询弹幕库"})
+            if parsed.path == "/api/danmaku/search":
+                return self._json(*api_dm_search(q))
+            return self._json(*api_dm_status())
         if parsed.path == "/api/recorder/files":
             return self._json(*api_rc_files(q))
         if parsed.path == "/api/recorder/media":
@@ -12076,6 +12401,17 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(400, {"error": "请求体不是合法 JSON"})
         if not isinstance(obj, dict):
             return self._json(400, {"error": "请求体必须是 JSON 对象"})
+
+        if parsed.path in ("/api/danmaku/import", "/api/recorder/archive") or (
+                parsed.path == "/api/recorder/add" and obj.get("archiveOnly")):
+            if not self._local_archive_request():
+                return self._json(403, {"error": "请从本机页面设置或导入弹幕"})
+            if self.headers.get_content_type() != "application/json":
+                return self._json(415, {"error": "弹幕设置和导入需要 application/json"})
+            if parsed.path == "/api/danmaku/import":
+                return self._json(*api_dm_import(obj))
+            if parsed.path == "/api/recorder/archive":
+                return self._json(*api_rc_archive(obj))
 
         if reward:
             try:
@@ -13358,6 +13694,10 @@ def main():
             rc_finalize_all("应用退出")
         except Exception as e:
             print("[recorder] 收尾异常：%s" % e)
+        DM_IMPORT_STOP.set()
+        if DM_IMPORT_THREAD and DM_IMPORT_THREAD.is_alive():
+            DM_IMPORT_THREAD.join()
+        DM_STORE.close()
         RC_MP4_POOL.shutdown(wait=True)  # 确保最后一段写完，再释放打包版自带的 FFmpeg
         song_studio.stop()
         tray_stop()

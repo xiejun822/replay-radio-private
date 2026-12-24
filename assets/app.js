@@ -1733,7 +1733,7 @@
     };
   })();
 
-  var VIEWS = ['live', 'multi', 'board', 'recorder', 'broadcast', 'schedule',
+  var VIEWS = ['live', 'multi', 'board', 'danmaku', 'recorder', 'broadcast', 'schedule',
                'playlist', 'dynamic', 'weibo', 'dd', 'revenue', 'about', 'settings', 'studio'];
   var KEY_MUTED = 'xl_muted';
   var KEY_LOOP = 'xl_loop';         // 循环播放：off / one / list / random（见 state.loop）
@@ -5420,6 +5420,9 @@
       hideBootVeil();
     }
     document.body.classList.toggle('view-board', name === 'board');
+    document.body.classList.toggle('view-danmaku', name === 'danmaku');
+    if (name === 'danmaku') { dmEnter(); hideBootVeil(); }
+    else if (prev === 'danmaku') dmLeave();
     /* 弹幕板与监控室共用同一套「按房间的弹幕 feed」：
        进板子要绑定工具条 + 画列；离开板子把列的解绑（后端 WS 到点会自己停）。
        两边互斥：离开监控室要关面板，但**不能**在进弹幕板时把板子的 feed 一起清掉。 */
@@ -6976,6 +6979,196 @@
 
   function rcQ(id) { return document.getElementById(id); }
 
+  /* 查成分仅使用本地归档，独立于弹幕板连接、登录状态及当前主播。 */
+  var dmRoom = '', dmBefore = '', dmRequest = 0, dmDelay, dmTimer;
+  var dmImporting = false, dmRunning = false, dmStatusRequest = 0;
+
+  function dmTime(ms) {
+    return ms ? new Date(ms).toLocaleString('zh-CN', {hour12: false}) : '—';
+  }
+
+  function dmSummary(data) {
+    rcQ('dm-nick').textContent = data.nick || (data.total ? '未记录昵称' : '未收录');
+    rcQ('dm-number').textContent = 'UID ' + data.uid;
+    rcQ('dm-count').textContent = data.rooms.length + ' 个';
+    rcQ('dm-total').textContent = data.total.toLocaleString() + ' 条';
+    rcQ('dm-last').textContent = dmTime(data.last);
+    var rooms = [{room: '', name: '全部直播间', count: data.total}].concat(data.rooms);
+    var roomList = rcQ('dm-rooms');
+    var left = roomList.scrollLeft, top = roomList.scrollTop;
+    roomList.innerHTML = rooms.map(function (r) {
+      var label = r.name || ('房间 ' + r.room);
+      if (r.room === dmRoom) rcQ('dm-room-title').textContent = label;
+      var share = data.total ? (100 * r.count / data.total).toFixed(1) : '0';
+      return '<button type="button" data-room="' + esc(r.room) + '" aria-pressed="' + (dmRoom === r.room)
+        + '" title="' + esc(r.room ? '最近发言 ' + dmTime(r.last) : label) + '">'
+        + '<span><b>' + esc(label) + '</b><em>' + esc(r.count.toLocaleString()) + ' 条</em></span>'
+        + (r.room ? '<small>房间 ' + esc(r.room) + ' · ' + share + '%</small>'
+          + '<i><i style="width:' + share + '%"></i></i>' : '') + '</button>';
+    }).join('');
+    roomList.scrollLeft = dmRoom ? left : 0;
+    roomList.scrollTop = dmRoom ? top : 0;
+  }
+
+  async function dmSearch(append) {
+    clearTimeout(dmDelay);
+    var request = ++dmRequest;
+    var note = rcQ('dm-notice'), results = rcQ('dm-results'), list = rcQ('dm-list'), more = rcQ('dm-more');
+    var uid = rcQ('dm-uid').value.trim(), start = rcQ('dm-start').value, end = rcQ('dm-end').value;
+    if (!/^[1-9][0-9]{0,19}$/.test(uid)) {
+      note.textContent = '请输入有效的观众 UID，只能使用正整数。';
+      return;
+    }
+    if (start && end && end < start) {
+      note.textContent = '结束日期不能早于开始日期。';
+      return;
+    }
+    var q = new URLSearchParams({uid: uid});
+    if (start) q.set('start', start);
+    if (end) q.set('end', end);
+    if (dmRoom) q.set('room', dmRoom);
+    var keyword = rcQ('dm-keyword').value.trim();
+    if (keyword) q.set('keyword', keyword);
+    if (append) q.set('before', dmBefore);
+    else {
+      list.replaceChildren();
+      more.hidden = true;
+    }
+    more.disabled = true;
+    note.textContent = '正在查询本机记录…';
+    try {
+      var response = await fetch('/api/danmaku/search?' + q, {cache: 'no-store'});
+      var data = await response.json();
+      if (request !== dmRequest) return;
+      if (!response.ok || data.error) throw new Error(data.error || '本机查询失败');
+      if (!append) dmSummary(data);
+      results.hidden = false;
+      var rows = data.items;
+      list.insertAdjacentHTML('beforeend', rows.map(function (item) {
+        return '<div class="dm-line"><time>' + dmTime(item.ts) + '</time>'
+          + '<button type="button" data-room="' + esc(item.room) + '" title="只看房间 ' + esc(item.room) + '">'
+          + esc(item.name || ('房间 ' + item.room)) + '</button>'
+          + '<span>' + esc(item.text) + '</span></div>';
+      }).join(''));
+      if (!list.children.length) {
+        list.textContent = data.total ? '当前筛选下没有匹配的发言。' : '该时段内本机未收录这个 UID 的发言。';
+      }
+      var last = rows[rows.length - 1];
+      dmBefore = last ? last.ts + '.' + last.id : '';
+      more.hidden = !data.more || !last;
+      note.textContent = '统计涵盖所选日期的全部房间，关键词只筛选发言明细。最新发言在前。';
+    } catch (err) {
+      if (request === dmRequest) note.textContent = '查询失败，' + err.message;
+    } finally {
+      if (request === dmRequest) more.disabled = false;
+    }
+  }
+
+  function dmPaintStatus(data) {
+    var job = data.job;
+    if (!job) throw new Error(data.error || '未收到导入状态');
+    rcQ('dm-status').textContent = '记录中 ' + data.active + ' / 已开启 ' + data.enabled + ' 个房间'
+      + (data.pending ? ' · 待写入 ' + data.pending + ' 条' : '')
+      + (data.dropped ? ' · 未能写入 ' + data.dropped + ' 条' : '');
+    rcQ('dm-error').textContent = [data.error, job.error].filter(Boolean).join(' · ');
+    rcQ('dm-job').textContent = job.running || job.finished ?
+      (job.running ? '正在导入' : '导入完成') + ' · 已处理 ' + job.files + ' 个文件，新增 ' + job.imported + ' 条'
+        + (job.skipped ? '，跳过 ' + job.skipped + ' 条' : '')
+        + (job.duplicates ? '，重复 ' + job.duplicates + ' 个文件' : '')
+        + (job.failed ? '，失败 ' + job.failed + ' 个文件' : '')
+      : '导入旧 XML 会扫描录播目录，也可手选其他目录。';
+    if ((dmRunning || dmImporting) && !job.running && !rcQ('dm-results').hidden && state.view === 'danmaku') dmSearch(false);
+    dmRunning = job.running;
+    rcQ('dm-import').disabled = rcQ('dm-pick').disabled = !!job.running;
+  }
+
+  async function dmStatus() {
+    clearTimeout(dmTimer);
+    if (state.view !== 'danmaku' || dmImporting) return;
+    var request = ++dmStatusRequest;
+    try {
+      var response = await fetch('/api/danmaku/status', {cache: 'no-store'});
+      var data = await response.json();
+      if (request === dmStatusRequest) dmPaintStatus(data);
+    } catch (err) {
+      if (request === dmStatusRequest) rcQ('dm-error').textContent = '读取状态失败，' + err.message;
+    }
+    if (request === dmStatusRequest) dmTimer = setTimeout(dmStatus, dmRunning ? 1000 : 5000);
+  }
+
+  async function dmImport(pick) {
+    dmImporting = true;
+    ++dmStatusRequest;
+    clearTimeout(dmTimer);
+    rcQ('dm-import').disabled = rcQ('dm-pick').disabled = true;
+    try {
+      var body = {};
+      if (pick) {
+        var chosen = await postJSON('/api/recorder/pick', {purpose: 'danmaku'});
+        if (chosen.cancelled) return;
+        if (!chosen.dir) throw new Error(chosen.error || '未收到所选目录');
+        body.dir = chosen.dir;
+      }
+      dmPaintStatus(await postJSON('/api/danmaku/import', body));
+    } catch (err) {
+      rcQ('dm-error').textContent = '导入失败，' + err.message;
+    } finally {
+      dmImporting = false;
+      rcQ('dm-import').disabled = rcQ('dm-pick').disabled = dmRunning;
+      if (state.view === 'danmaku') dmTimer = setTimeout(dmStatus, dmRunning ? 1000 : 5000);
+    }
+  }
+
+  function dmEnter() {
+    dmStatus();
+    var uid = new URLSearchParams(location.hash.split('?')[1]).get('uid');
+    if (uid && state.view === 'danmaku') {
+      rcQ('dm-form').reset();
+      rcQ('dm-uid').value = uid;
+      rcQ('dm-results').hidden = true;
+      dmRoom = '';
+      rcQ('dm-keyword').value = '';
+      dmSearch(false);
+    } else if (!rcQ('dm-results').hidden) dmSearch(false);
+  }
+
+  function dmLeave() {
+    clearTimeout(dmTimer);
+    clearTimeout(dmDelay);
+    ++dmStatusRequest;
+    ++dmRequest;
+  }
+
+  function bindDanmaku() {
+    rcQ('dm-form').oninput = function () {
+      ++dmRequest;
+      clearTimeout(dmDelay);
+      rcQ('dm-results').hidden = true;
+      rcQ('dm-notice').textContent = '点击查询或按回车查看记录。日期留空可查全部。';
+    };
+    rcQ('dm-form').onsubmit = function (event) {
+      event.preventDefault();
+      dmRoom = '';
+      rcQ('dm-keyword').value = '';
+      dmSearch(false);
+    };
+    rcQ('dm-results').onclick = function (event) {
+      var button = event.target.closest('button[data-room]');
+      if (!button) return;
+      dmRoom = button.dataset.room;
+      dmSearch(false);
+    };
+    rcQ('dm-keyword').oninput = function () {
+      ++dmRequest;
+      clearTimeout(dmDelay);
+      rcQ('dm-more').hidden = true;
+      dmDelay = setTimeout(function () { dmSearch(false); }, 280);
+    };
+    rcQ('dm-more').onclick = function () { dmSearch(true); };
+    rcQ('dm-import').onclick = function () { dmImport(false); };
+    rcQ('dm-pick').onclick = function () { dmImport(true); };
+  }
+
   function rcLocalRoute() {
     return location.hash.split('?')[0] === '#/live'
       && new URLSearchParams(location.hash.split('?')[1]).get('source') === 'local';
@@ -7090,8 +7283,9 @@
         var b = el.rcNavRoomsList.querySelector('[data-goto="' + r.room + '"]');
         if (!b) return;
         var dot = b.querySelector('[data-role="dot"]');
-        if (dot) dot.className = 'dot ' + (RC_CLASS[r.state] || '');
-        b.title = r.name + ' · ' + (RC_LABEL[r.state] || r.state);
+        if (dot) dot.className = 'dot ' + (r.archiveState === 'recording' ? 'rec' : RC_CLASS[r.state] || '');
+        b.title = r.name + ' · ' + (r.archive && !r.enabled ? '未录像' : RC_LABEL[r.state] || r.state)
+          + (r.archive ? ' · ' + rcArchiveLabel(r) : '');
       });
     }
     var auto = !!(d.settings && d.settings.auto);
@@ -7137,6 +7331,15 @@
     return arr;
   }
 
+  function rcArchiveLabel(r) {
+    if (!r.archive) return '可独立于录像开启';
+    if (r.archiveError) return r.archiveError;
+    if (r.archiveState === 'recording') return '记录中 · 本次 ' + (r.archiveCount || 0) + ' 条';
+    if (r.archiveState === 'connecting') return '正在连接弹幕…';
+    if (r.archiveState === 'error') return '弹幕连接异常，正在重试';
+    return '等待开播';
+  }
+
   function rcRoomHtml(r) {
     return '<div class="rc-room" data-room="' + esc(r.room) + '">'
       + '<div class="rc-room-top">'
@@ -7150,6 +7353,10 @@
       + '<div class="rc-meta-row"><span class="rc-area" data-role="area"></span>'
       + '<span class="rc-size" data-role="size"></span></div>'
       + '<p class="rc-err" data-role="err" hidden></p>'
+      + '<label class="rc-opt rc-archive">'
+      + '<span class="rc-opt-t">记录弹幕<em data-role="archive-state"></em></span>'
+      + '<input type="checkbox" data-act="archive" aria-label="记录 ' + esc(r.name) + ' 的弹幕">'
+      + '<i class="rc-sw" aria-hidden="true"></i></label>'
       + '<div class="rc-btns">'
       + '<button class="btn small primary" data-act="toggle" type="button" title="开始/停止监控">开始</button>'
       + '<button class="btn small ghost" data-act="live" type="button" title="在新标签页打开原直播间">直播间</button>'
@@ -7175,6 +7382,7 @@
       var st = r.state || 'idle';
       var sb = card.querySelector('[data-role="st"]');
       var txt = RC_LABEL[st] || st;
+      if (r.archive && !r.enabled && st === 'idle') txt = '只收弹幕';
       if (st === 'recording') txt = '录制中 ' + fmtClock(rcElapsed(r));
       if (sb) {
         sb.className = 'rc-st ' + (RC_CLASS[st] || '');
@@ -7184,7 +7392,7 @@
       }
       var tl = card.querySelector('[data-role="title"]');
       if (tl) {
-        tl.textContent = r.title || (r.enabled ? '等待开播…' : '还没开始监控');
+        tl.textContent = r.title || (r.archiveState === 'recording' ? '直播中' : r.enabled || r.archive ? '等待开播…' : '还没开始监控');
         tl.title = r.title || '';
       }
       var ar = card.querySelector('[data-role="area"]');
@@ -7197,7 +7405,7 @@
         var bits = [];
         if (st === 'recording' && r.bytes) bits.push(rcSize(r.bytes));
         if (r.segNo > 1) bits.push('第 ' + r.segNo + ' 段');
-        if (r.hasXml) bits.push('弹幕');
+        if (r.hasXml) bits.push('弹幕 XML');
         if (r.hasCover) bits.push('封面');
         sz.textContent = bits.join(' · ');
       }
@@ -7206,9 +7414,15 @@
         er.hidden = !r.error;
         er.textContent = r.error || '';
       }
+      var archive = card.querySelector('[data-act="archive"]');
+      if (!archive.disabled) archive.checked = !!r.archive;
+      var status = card.querySelector('[data-role="archive-state"]');
+      status.textContent = rcArchiveLabel(r);
+      status.classList.toggle('rc-warning', !!r.archiveError || r.archiveState === 'error');
       var btn = card.querySelector('[data-act="toggle"]');
       if (btn) {
-        btn.textContent = r.enabled ? '停止' : '开始';
+        btn.textContent = r.enabled ? '停录' : '录像';
+        btn.title = r.enabled ? '停止录像和视频监控' : '开播后自动录像';
         btn.className = 'btn small ' + (r.enabled ? 'ghost' : 'primary');
       }
     });
@@ -7216,6 +7430,7 @@
 
   function rcPaintMeta(d) {
     var rooms = d.rooms || [];
+    var archiving = rooms.filter(function (r) { return r.archiveState === 'recording'; }).length;
     var rec = rooms.filter(function (r) { return r.state === 'recording'; }).length;
     var wait = rooms.filter(function (r) { return r.enabled && r.state !== 'recording'; }).length;
     var free = (d.disk && d.disk.free) || 0;
@@ -7224,14 +7439,16 @@
         + (d.ffmpeg ? '<b>已就绪</b>' : '<b class="warn">未找到</b>')
         + '</span><span>剩余 <b>' + rcSize(free) + '</b></span>'
         + '<span><b>' + rec + '</b> / ' + d.maxLive + ' 路录制中</span>'
+        + '<span><b>' + archiving + '</b> 路记录弹幕中</span>'
         + '<span>' + rooms.length + ' 个房间</span>'
         + (d.busy ? '<span class="warn">后台写盘中，关页面不会中断</span>' : '');
     }
     var pill = rcQ('rc-head-pill');
     var ptxt = rcQ('rc-head-pill-txt');
     if (pill && ptxt) {
-      pill.className = 'rc-pill ' + (rec ? 'rec' : (wait ? 'wait' : ''));
+      pill.className = 'rc-pill ' + (rec || archiving ? 'rec' : (wait ? 'wait' : ''));
       ptxt.textContent = rec ? ('录制中 ' + rec + ' 路')
+        : archiving ? ('记录弹幕中 ' + archiving + ' 路')
         : (wait ? ('等待开播 ' + wait + ' 个') : '空闲');
     }
   }
@@ -7845,7 +8062,9 @@
     button.disabled = true;
     note.textContent = '正在查询房间…';
     try {
-      var d = await postJSON('/api/recorder/add', {input: value});
+      var body = {input: value};
+      if (rcQ('rc-archive-only').checked) body.archiveOnly = true;
+      var d = await postJSON('/api/recorder/add', body);
       if (!d.ok) throw new Error(d.error || '本地服务未能添加房间');
       if (input.value.trim() === value) input.value = '';
       note.textContent = '已添加 ' + (d.name || d.room) + '（房间 ' + d.room + '）';
@@ -7890,6 +8109,7 @@
   }
 
   function rcEnter() {
+    if (location.hash === '#/recorder?tab=rooms') rcState.tab = 'rooms';
     rcSetTab(rcState.tab);
     rcLoad();
     if (rcState.timer) clearInterval(rcState.timer);
@@ -7914,6 +8134,15 @@
   function bindRecorder() {
     if (el.rcGrid) {
       rcQ('rc-add-form').addEventListener('submit', rcAdd);
+      el.rcGrid.addEventListener('change', async function (e) {
+        var input = e.target;
+        if (!input.matches('[data-act="archive"]')) return;
+        input.disabled = true;
+        var room = input.closest('.rc-room').dataset.room;
+        var ok = await rcPost('/api/recorder/archive', {room: room, enabled: input.checked});
+        if (!ok) input.checked = !input.checked;
+        input.disabled = false;
+      });
       el.rcGrid.addEventListener('click', function (e) {
         var b = e.target.closest ? e.target.closest('button') : null;
         if (!b) return;
@@ -7922,7 +8151,8 @@
         var room = card.getAttribute('data-room');
         var act = b.getAttribute('data-act');
         if (act === 'toggle') {
-          rcToggle(room, !!(b.textContent.indexOf('停止') >= 0));
+          var current = rcState.data.rooms.find(function (r) { return r.room === room; });
+          if (current) rcToggle(room, current.enabled);
         } else if (act === 'live') {
           window.open('https://live.bilibili.com/' + encodeURIComponent(room),
                       '_blank', 'noopener');
@@ -9310,6 +9540,7 @@
     /* 自动歌切：入口在设置页，面板在播放器下方。识别全部走后端。 */
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
     bindRecorder();
+    bindDanmaku();
     if (el.scRun) el.scRun.addEventListener('click', scStart);
     if (el.scApply) el.scApply.addEventListener('click', scApply);
     if (el.scClose) el.scClose.addEventListener('click', closeSongcut);
@@ -9887,7 +10118,7 @@
     var box = document.getElementById('onboard');
     if (!box) return;
     box.hidden = false;
-    ['ob-open-studio', 'ob-open-recorder', 'ob-open-revenue'].forEach(function (id) {
+    ['ob-open-studio', 'ob-open-recorder', 'ob-open-revenue', 'ob-open-danmaku'].forEach(function (id) {
       document.getElementById(id).onclick = function (event) {
         event.preventDefault();
         location.hash = this.hash;
@@ -10397,9 +10628,13 @@
   function bdDmRow(it) {
     var row = document.createElement('div');
     row.className = 'bd-line' + (it.admin ? ' admin' : '');
+    var uid = String(it.uid || '');
+    var canQuery = /^[1-9][0-9]{0,19}$/.test(uid) && (typeof it.uid === 'string' || Number.isSafeInteger(it.uid));
+    var nick = esc(it.uname || (canQuery ? uid : '匿名')) + '：';
+    var color = 'style="color:hsl(' + ((it.uid || 0) % 360) + ',70%,72%)"';
     row.innerHTML = '<time>' + bdClock(it.t) + '</time>' + bdDmBadges(it)
-      + '<span class="bd-nm" style="color:hsl(' + ((it.uid || 0) % 360) + ',70%,72%)">'
-      + esc(it.uname || '') + '：</span>';
+      + (canQuery ? '<a class="bd-nm" title="查成分 · UID ' + uid + '" href="#/danmaku?uid=' + uid + '" '
+        + color + '>' + nick + '</a>' : '<span class="bd-nm" ' + color + '>' + nick + '</span>');
     if (it.emoticon && it.emoticon.url) {
       var im = document.createElement('img');
       im.className = 'bd-em';
@@ -11561,7 +11796,7 @@
       var picked = false;
       try { picked = sessionStorage.getItem(PICK_KEY) === '1'; } catch (e) { /* 隐私模式 */ }
       // 有主播且这个会话已经选过人 → 直接进频道；否则停在选择页
-      if (rcLocalRoute() || ['#/studio', '#/recorder', '#/revenue'].includes(location.hash.split('?')[0]) || ((list.length || outsideRooms.length) && picked)) initMain();
+      if (rcLocalRoute() || ['#/studio', '#/recorder', '#/revenue', '#/danmaku'].includes(location.hash.split('?')[0]) || ((list.length || outsideRooms.length) && picked)) initMain();
       else showPicker(!list.length);
     }).catch(function () {
       initMain();                  // 服务不在：按老路子走，让页面自己报「未连接」
@@ -11965,7 +12200,7 @@
     }
 
     // 直播页可直接进入，已选主播可能都没有回放清单。
-    if (rcLocalRoute() || ['#/broadcast', '#/studio', '#/recorder', '#/revenue'].includes(location.hash.split('?')[0])) route();
+    if (rcLocalRoute() || ['#/broadcast', '#/studio', '#/recorder', '#/revenue', '#/danmaku'].includes(location.hash.split('?')[0])) route();
 
     if (isMainOnly() && window.PROGRAMS && window.PROGRAMS.programs
         && window.PROGRAMS.programs.length) {
