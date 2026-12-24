@@ -1,7 +1,7 @@
 (() => {
   const byId = id => document.getElementById(id);
   const box = document.createElement('section');
-  box.className = 'visual-controls';
+  box.className = 'rr-media-controls';
   box.innerHTML = `
     <div class="visual-controls-heading"><strong>识别歌曲</strong></div>
     <button class="button primary" type="button" id="identify-song" disabled>一键识别</button>
@@ -12,7 +12,7 @@
       <label id="identify-lyrics-label">歌词预览<textarea id="identify-lyrics" rows="4" readonly></textarea></label>
       <button class="button ghost" type="button" id="identify-import">追加到歌词时间线</button>
     </div>`;
-  byId('song-title').closest('section').querySelector('.editor-section-title').after(box);
+  byId('media-input').closest('.upload-grid').after(box);
   const button = byId('identify-song');
   const status = byId('identify-status');
   const result = byId('identify-result');
@@ -26,18 +26,15 @@
     preview.value = '';
   }
   clearResult();
-  for (const [input, media] of [['media-input', 'audio-source'], ['video-input', 'video-source']]) {
-    byId(input).addEventListener('change', event => {
-      if (!event.target.files.length) return;
-      pending?.abort();
-      pending = null;
-      file = event.target.files[0];
-      player = byId(media);
-      button.disabled = false;
-      clearResult();
-      status.textContent = '可拖到伴奏清楚的位置，再点识别。仅发送音乐指纹。';
-    });
-  }
+  document.addEventListener('songcut:media', ({detail}) => {
+    pending?.abort();
+    pending = null;
+    file = detail.file;
+    player = byId(detail.kind + '-source');
+    button.disabled = false;
+    clearResult();
+    status.textContent = '可拖到伴奏清楚的位置，再点识别。仅发送音乐指纹。';
+  });
   button.onclick = async () => {
     clearResult();
     const controller = new AbortController();

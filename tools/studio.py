@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlparse
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
 SOURCE = BASE / "vendor" / "songcut-studio"
@@ -202,8 +202,10 @@ def open_editor(main_port, ffmpeg, alive, bye, clip=None, lyrics=None):
 
             class Editor(studio.Handler):
                 def do_GET(self):
-                    path = urlsplit(self.path).path
-                    if path in ("/", "/index.html"):
+                    url = urlparse(self.path)
+                    path = url.path
+                    # The hidden batch renderer must not open its own ReplayRadio session.
+                    if path in ("/", "/index.html") and url.query != "concert-render":
                         page = (SOURCE / "index.html").read_text(encoding="utf-8")
                         page = page.replace("</body>", '<script src="/rr/recognize.js"></script><script src="/rr/trim.js"></script><script src="/rr/import.js"></script></body>')
                         return self.send_bytes(page.encode(), "text/html; charset=utf-8")
@@ -214,13 +216,6 @@ def open_editor(main_port, ffmpeg, alive, bye, clip=None, lyrics=None):
                         return self.send_bytes((BASE / "assets" / "studio-recognize.js").read_bytes(), "application/javascript")
                     if path == "/rr/trim.js":
                         return self.send_bytes((BASE / "assets" / "studio-trim.js").read_bytes(), "application/javascript")
-                    # Each exported clip gets its own draft; keep the normal editor's draft
-                    # and layout presets when two songs are open at the same time.
-                    if path == "/pendant-storage.js":
-                        script = (SOURCE / "pendant-storage.js").read_text(encoding="utf-8")
-                        script = script.replace("DB='songcut-studio-drafts'",
-                            "DB='songcut-studio-drafts'+(new URLSearchParams(location.search).get('clip') || '')")
-                        return self.send_bytes(script.encode(), "application/javascript")
                     if path.startswith("/rr/clip/"):
                         item = self.server.clips.get(path.split("/")[-1])
                         if not item:
@@ -312,7 +307,7 @@ def open_editor(main_port, ffmpeg, alive, bye, clip=None, lyrics=None):
                             return self._send_json(400, {"error": "页面编号无效"})
                         (alive if self.path == "/rr/alive" else bye)("studio-" + value)
                         return self._send_json(200, {"ok": True})
-                    if self.path == "/api/shutdown":
+                    if urlparse(self.path).path.strip("/") == "api/shutdown":
                         return self._send_json(409, {"error": "请关闭制作台标签页，或从 ReplayRadio 停止本地服务"})
                     return super().do_POST()
 

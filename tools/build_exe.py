@@ -36,7 +36,7 @@ OUT = os.path.join(ROOT, "发布")
 # 这些 build_* 目录纯属缓存（不进包、不进版本库），可以随时手动删除。
 BUILD = os.path.join(ROOT, "build_%s" % time.strftime("%Y%m%d_%H%M%S"))
 
-APP_VERSION = "1.9.51"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
+APP_VERSION = "1.9.52"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
 PYI_NAME = "ReplayRadio"                  # PyInstaller 内部用名（ASCII）
 # 给用户的文件名带版本号 —— 发布目录里会同时存在多个版本，一眼能看出哪个是新的。
 # 内部标识（APP_TAG、释放目录、实例探测）都走 HTTP 或固定字符串，**不依赖这个文件名**，
@@ -315,9 +315,13 @@ def build_exe():
     studio_dir = os.path.join(ROOT, "vendor", "songcut-studio")
     if not os.path.isfile(os.path.join(studio_dir, "server.py")):
         sys.exit("缺少歌切制作台，请先运行 git submodule update --init")
+    studio_assets = ("rain-canopy.png", "liubai-cover.png", "rain-sample.wav",
+                     "163MusicLyrics-LICENSE.txt", "在线歌词与开源说明.md")
     for name in sorted(os.listdir(studio_dir)):
-        if name.endswith((".py", ".js", ".html", ".css", ".json")):
+        if name.endswith((".py", ".js", ".html", ".css", ".json")) or name in studio_assets:
             args += ["--add-data", os.path.join(studio_dir, name) + os.pathsep + "vendor/songcut-studio"]
+    # 保留 RC4 内置字体的相对路径及随附的 OFL 声明。
+    args += ["--add-data", os.path.join(studio_dir, "rain-fonts") + os.pathsep + "vendor/songcut-studio/rain-fonts"]
     probe = os.environ.get("FFPROBE") or (os.path.join(os.path.dirname(ff), "ffprobe.exe") if ff else "")
     if not os.path.isfile(probe):
         probe = shutil.which("ffprobe")

@@ -1,7 +1,7 @@
 (() => {
   const byId = id => document.getElementById(id);
   const panel = document.createElement('section');
-  panel.className = 'visual-controls';
+  panel.className = 'rr-media-controls';
   panel.setAttribute('aria-label', '素材裁剪');
   panel.innerHTML = `
     <div class="visual-controls-heading"><strong>素材裁剪</strong><span id="trim-length"></span></div>
@@ -85,25 +85,24 @@
     if (ready && !request && !valid) status.textContent = '请输入有效时间，终点须晚于起点且在素材时长内。';
   }
 
-  for (const [inputId, playerId] of [['media-input', 'audio-source'], ['video-input', 'video-source']]) {
-    const input = byId(inputId);
-    const media = byId(playerId);
-    input.addEventListener('change', () => {
-      if (!input.files[0]) return;
-      request?.abort();
-      request = null;
-      waveRequest?.abort(); waveRequest=null; wave.hidden=true;
-      activeInput = input;
-      source = input.files[0];
-      player = media;
-      if (save.hasAttribute('href')) URL.revokeObjectURL(save.href);
-      save.removeAttribute('href');
-      save.style.display = 'none';
-      status.textContent = '建议在歌词打点前裁剪，片段从 00:00 开始。';
-      startField.value = '00:00';
-      endField.value = '';
-      update();
-    });
+  document.addEventListener('songcut:media', ({detail}) => {
+    request?.abort();
+    request = null;
+    waveRequest?.abort();
+    waveRequest = null;
+    wave.hidden = true;
+    activeInput = byId(detail.kind === 'video' ? 'video-input' : 'media-input');
+    source = detail.file;
+    player = byId(detail.kind + '-source');
+    if (save.hasAttribute('href')) URL.revokeObjectURL(save.href);
+    save.removeAttribute('href');
+    save.style.display = 'none';
+    status.textContent = '建议在歌词打点前裁剪，片段从 00:00 开始。';
+    startField.value = '00:00';
+    endField.value = '';
+    update();
+  });
+  for (const media of [byId('audio-source'), byId('video-source')]) {
     media.addEventListener('loadedmetadata', () => {
       if (media !== player || !Number.isFinite(media.duration)) return;
       endField.value = clock(media.duration);

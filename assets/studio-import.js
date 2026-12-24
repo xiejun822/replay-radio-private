@@ -8,34 +8,31 @@
   window.addEventListener('pageshow', alive);
   window.addEventListener('pagehide', () => navigator.sendBeacon('/rr/bye', page));
 
-  // Upstream loads the layout schema and saved draft before binding its controls.
-  if (!document.getElementById('flow-background-preview-video')) {
-    await new Promise(resolve => {
-      const observer = new MutationObserver(() => {
-        if (document.getElementById('flow-background-preview-video')) {
-          observer.disconnect();
-          resolve();
-        }
-      });
-      observer.observe(document.body, {childList:true});
-    });
+  // Wait for the editor to finish loading the draft and binding its media controls.
+  if (!document.body.dataset.studioReady) {
+    await new Promise(resolve => document.addEventListener('songcut:ready', resolve, {once:true}));
   }
   const close = document.getElementById('shutdown-studio');
   if (Number.isInteger(port) && port > 0 && port <= 65535) {
     const back = document.createElement('a');
     back.className = close.className;
     back.href = 'http://127.0.0.1:' + port + '/';
-    back.textContent = '返回 ReplayRadio';
+    back.textContent = '← 返回';
+    back.title = '返回 ReplayRadio';
+    back.setAttribute('aria-label', back.title);
+    back.style.width = 'auto';
+    back.style.whiteSpace = 'nowrap';
     close.replaceWith(back);
     // 上游在导出期间还会更新这个控件的 disabled 状态。
     back.id = 'shutdown-studio';
   }
   const id = params.get('clip');
   if (!id) return;
+  document.getElementById('workspace-studio-tab').click();
   const notice = document.createElement('p');
   notice.setAttribute('role', 'status');
   notice.className = 'field-note';
-  document.getElementById('save-state').closest('.section-heading').after(notice);
+  document.querySelector('#workspace-studio .section-heading').after(notice);
   async function readPart(url, label, headers, decode) {
     for (let attempt = 1; ; attempt++) {
       let response;
@@ -104,9 +101,7 @@
         });
       }
       notice.textContent = '已导入 ' + info.name;
-      for (const control of [input, document.getElementById('media-input')]) {
-        control.addEventListener('change', () => notice.remove(), {once:true});
-      }
+      document.addEventListener('songcut:media', () => notice.remove(), {once:true});
     } catch (error) {
       notice.textContent = '切片导入失败：' + error.message + ' ';
       const retry = document.createElement('button');
